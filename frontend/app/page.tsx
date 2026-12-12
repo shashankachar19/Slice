@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import {
   AnimatePresence,
@@ -34,11 +34,12 @@ type ScanResponse = {
     needs_review_count?: number;
   };
 };
-type JoinResponse = { user_id: string; user_name: string };
+type JoinResponse = { user_id: string; user_name: string; session_token: string };
 type CreateResponse = {
   lobby_id: string;
   items: ScanItem[];
   receipt_totals?: ReceiptTotals;
+  receipt_image_url?: string | null;
 };
 
 type TaxBreakdownRow = { name: string; amount: number };
@@ -107,8 +108,8 @@ function buildReviewDraft(items: ScanItem[], totals?: ReceiptTotals): {
   const tax = asMoney(totals?.detected_tax_total, 0);
   const serviceCharge = asMoney(totals?.detected_service_charge, 0);
   const detectedGrand = asMoney(totals?.detected_grand_total, 0);
-  const grandTotal = detectedGrand > 0 ? detectedGrand : Number((subtotal + tax).toFixed(2));
-  const inferredRound = Number((grandTotal - subtotal - tax).toFixed(2));
+  const grandTotal = detectedGrand > 0 ? detectedGrand : Number((subtotal + tax + serviceCharge).toFixed(2));
+  const inferredRound = Number((grandTotal - subtotal - tax - serviceCharge).toFixed(2));
   const roundOff = asMoney(totals?.detected_round_off, inferredRound);
   return {
     subtotal: subtotal.toFixed(2),
@@ -474,6 +475,7 @@ export default function Page() {
   const [userName, setUserName] = useState("Shashank");
   const [lobbyId, setLobbyId] = useState("");
   const [userId, setUserId] = useState("");
+  const [sessionToken, setSessionToken] = useState("");
   const [joinLobbyCode, setJoinLobbyCode] = useState("");
   const [items, setItems] = useState<ScanItem[]>([]);
   const [summary, setSummary] = useState<LobbySummary | null>(null);
@@ -488,6 +490,7 @@ export default function Page() {
   const [selectedCameraId, setSelectedCameraId] = useState<string>("");
   const [isBillViewerOpen, setIsBillViewerOpen] = useState(false);
   const [isTotalModalOpen, setIsTotalModalOpen] = useState(false);
+  const [isInviteModalOpen, setIsInviteModalOpen] = useState(false);
   const [billZoom, setBillZoom] = useState(1);
   const [successItemId, setSuccessItemId] = useState<string | null>(null);
   const [liveBeat, setLiveBeat] = useState(false);
@@ -611,31 +614,7 @@ export default function Page() {
     });
     return list.slice(0, 5);
   }, [items]);
-  const claimedPercent = useMemo(() => {
-    const serverPct = Number(summary?.claim_progress_pct ?? NaN);
-    if (Number.isFinite(serverPct) && serverPct >= 0 && items.length === 0) return Math.min(100, serverPct);
-    const base = Number(
-      items.reduce((acc, it) => acc + Number(it?.quantity || 0) * Number(it?.unit_price || 0), 0) ||
-      summary?.item_subtotal ||
-      summary?.grand_total ||
-      0
-    );
-    const claimed = Number(summary?.claimed_total || 0);
-    if (base <= 0) return 0;
-    return Math.min(100, (claimed / base) * 100);
-  }, [summary, items]);
-  const uiItemSubtotal = useMemo(
-    () =>
-      Number(
-        items
-          .reduce((acc, it) => acc + Number(it?.quantity || 0) * Number(it?.unit_price || 0), 0)
-          .toFixed(2)
-      ),
-    [items]
-  );
-  const uiExtraCharges = useMemo(() => Number(summary?.extra_charges || 0), [summary]);
-  const uiGrandTotal = useMemo(() => Number((uiItemSubtotal + uiExtraCharges).toFixed(2)), [uiItemSubtotal, uiExtraCharges]);
-  const lobbyBaseTotal = useMemo(
+  const parsedItemsSubtotal = useMemo(
     () =>
       Number(
         items
@@ -649,6 +628,29 @@ export default function Page() {
       ),
     [items]
   );
+  const uiItemSubtotal = useMemo(() => {
+    const serverSub = Number(summary?.item_subtotal ?? NaN);
+    if (Number.isFinite(serverSub) && serverSub > 0) return Number(serverSub.toFixed(2));
+    return parsedItemsSubtotal;
+  }, [summary, parsedItemsSubtotal]);
+  const uiExtraCharges = useMemo(() => Number(summary?.extra_charges || 0), [summary]);
+  const uiGrandTotal = useMemo(() => {
+    const serverGrand = Number(summary?.grand_total ?? NaN);
+    if (Number.isFinite(serverGrand) && serverGrand > 0) return Number(serverGrand.toFixed(2));
+    return Number((uiItemSubtotal + uiExtraCharges).toFixed(2));
+  }, [summary, uiItemSubtotal, uiExtraCharges]);
+  const claimedPercent = useMemo(() => {
+    const serverPct = Number(summary?.claim_progress_pct ?? NaN);
+    if (Number.isFinite(serverPct) && serverPct >= 0) return Math.min(100, serverPct);
+    const base = uiGrandTotal || uiItemSubtotal;
+    const claimed = Number(summary?.claimed_total || 0);
+    if (base <= 0) return 0;
+    return Math.min(100, (claimed / base) * 100);
+  }, [summary, uiGrandTotal, uiItemSubtotal]);
+  const lobbyBaseTotal = useMemo(
+    () => (uiItemSubtotal > 0 ? uiItemSubtotal : parsedItemsSubtotal),
+    [uiItemSubtotal, parsedItemsSubtotal]
+  );
   const participantComputedTotals = useMemo(() => {
     const out: Record<
       string,
@@ -658,13 +660,19 @@ export default function Page() {
       const claimedBaseFromItems = Number(
         (user.items || []).reduce((acc, row) => acc + Number(row.amount || 0), 0).toFixed(2)
       );
-      const claimedBaseFallback = Number(user.base_total || 0);
+      const serverBase = Number(user.base_total ?? NaN);
       const claimedBase = Number(
-        (claimedBaseFromItems > 0 ? claimedBaseFromItems : claimedBaseFallback).toFixed(2)
+        (Number.isFinite(serverBase) ? serverBase : claimedBaseFromItems).toFixed(2)
       );
       const ratio = lobbyBaseTotal > 0 ? claimedBase / lobbyBaseTotal : 0;
-      const extraShare = Number((uiExtraCharges * ratio).toFixed(2));
-      const finalPayable = Number((claimedBase + extraShare).toFixed(2));
+      const serverExtra = Number(user.extra_share ?? NaN);
+      const extraShare = Number(
+        (Number.isFinite(serverExtra) ? serverExtra : uiExtraCharges * ratio).toFixed(2)
+      );
+      const serverTotal = Number(user.total ?? NaN);
+      const finalPayable = Number(
+        (Number.isFinite(serverTotal) ? serverTotal : claimedBase + extraShare).toFixed(2)
+      );
       out[uid] = {
         user_name: user.user_name,
         claimedBase,
@@ -702,7 +710,21 @@ export default function Page() {
   const joinUrl = useMemo(() => {
     if (!lobbyId) return "";
     if (typeof window === "undefined") return "";
-    return `${window.location.origin}/join?lobby_id=${encodeURIComponent(lobbyId)}`;
+    // Use the network-accessible host from API_BASE for share links so friends
+    // on the same WiFi can reach the frontend. Falls back to window.location.origin.
+    let origin = window.location.origin;
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      try {
+        const apiUrl = new URL(API_BASE);
+        if (apiUrl.hostname !== "localhost" && apiUrl.hostname !== "127.0.0.1") {
+          origin = `${window.location.protocol}//${apiUrl.hostname}:${window.location.port}`;
+        }
+      } catch {
+        // keep origin as-is
+      }
+    }
+    return `${origin}/join?lobby_id=${encodeURIComponent(lobbyId)}`;
   }, [lobbyId]);
 
   const joinQrUrl = useMemo(() => {
@@ -751,6 +773,7 @@ export default function Page() {
     setLobbyId(createData.lobby_id);
     setUserName(joinData.user_name || userName);
     setUserId(joinData.user_id);
+    setSessionToken(joinData.session_token || "");
     setItems((prev) => mergeItemsById(prev, createData.items || []));
     setStep("lobby");
     setStatus(`Lobby ${createData.lobby_id} ready`);
@@ -771,6 +794,7 @@ export default function Page() {
     setPasscode(targetPasscode);
     setUserName(joinData.user_name || targetName);
     setUserId(joinData.user_id);
+    setSessionToken(joinData.session_token || "");
     setStep("lobby");
     setStatus(`Joined lobby ${targetLobbyId}`);
     await fetchLobbyState(targetLobbyId);
@@ -986,9 +1010,11 @@ export default function Page() {
     setBillImageSource(null);
     setLobbyId("");
     setUserId("");
+    setSessionToken("");
     setShowAddItem(false);
     setScanReview(null);
     setIsTotalModalOpen(false);
+    setIsInviteModalOpen(false);
     setAppRole("host");
     setStep("landing");
     setStatus(message);
@@ -1007,7 +1033,10 @@ export default function Page() {
     try {
       const res = await fetch(`${API_BASE}/lobby/${lobbyId}?actor_user_id=${encodeURIComponent(userId)}`, {
         method: "DELETE",
-        headers: { "X-Lobby-Passcode": passcode },
+        headers: {
+          "X-Lobby-Passcode": passcode,
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -1203,6 +1232,16 @@ export default function Page() {
   }
 
   function backToScanner() {
+    setIsInviteModalOpen(false);
+    setIsTotalModalOpen(false);
+    setIsBillViewerOpen(false);
+    setClaimConfirm(null);
+    setResetConfirm(null);
+    setShowAddItem(false);
+    setLobbyId("");
+    setUserId("");
+    setSessionToken("");
+    setAppRole("host");
     setStep("scanner");
     setBillImage(null);
     setBillImageSource(null);
@@ -1272,7 +1311,10 @@ export default function Page() {
     }
     const res = await fetch(`${API_BASE}/lobby/${lobbyId}/item-add`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      },
       body: JSON.stringify({
         lobby_passcode: passcode,
         actor_user_id: userId,
@@ -1337,7 +1379,10 @@ export default function Page() {
     try {
       const res = await fetch(`${API_BASE}/claim-item`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
         body: JSON.stringify({
           lobby_id: lobbyId,
           user_id: userId,
@@ -1415,7 +1460,10 @@ export default function Page() {
     const computedCost = resolveItemCost(editDraft.quantity, editDraft.unit_price, editDraft.cost);
     const res = await fetch(`${API_BASE}/lobby/${lobbyId}/item-update`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      },
       body: JSON.stringify({
         item_id: itemId,
         lobby_passcode: passcode,
@@ -1455,7 +1503,10 @@ export default function Page() {
     setResetConfirm(null);
     await fetch(`${API_BASE}/lobby/${lobbyId}/claim-reset`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      },
       body: JSON.stringify({
         item_id: itemId,
         user_id: resetUserId || null,
@@ -1682,7 +1733,7 @@ export default function Page() {
 
   return (
     <main
-      className="relative mx-auto flex max-w-7xl flex-col p-4 lg:flex-row lg:flex-wrap lg:p-8"
+      className="relative mx-auto flex max-w-7xl flex-col overflow-x-hidden p-4 lg:flex-row lg:flex-wrap lg:p-8"
       onTouchStart={onMainTouchStart}
       onTouchMove={onMainTouchMove}
       onTouchEnd={onMainTouchEnd}
@@ -1724,7 +1775,7 @@ export default function Page() {
         />
       )}
       <header className="header-glass mb-4 w-full border-b border-white/10 p-4">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <motion.div
             whileHover={{ rotate: 10, scale: 1.1 }}
@@ -1752,13 +1803,21 @@ export default function Page() {
             <p className="text-sm font-light text-slate-300">High-Gloss Fintech Bill Split</p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {step === "lobby" && (
+            <MagneticButton
+              className="btn-primary rounded-full px-3.5 py-1.5 text-xs"
+              onClick={() => setIsInviteModalOpen(true)}
+            >
+              Invite
+            </MagneticButton>
+          )}
           {step === "lobby" && appRole === "host" && (
             <MagneticButton className="btn-ghost rounded-full px-3 py-1 text-xs" onClick={backToScanner}>
               New Scan
             </MagneticButton>
           )}
-          <div className="status-pill font-price">{status}</div>
+          <div className="status-pill font-price max-w-[150px] truncate sm:max-w-none">{status}</div>
         </div>
         </div>
       </header>
@@ -1807,14 +1866,12 @@ export default function Page() {
         </div>
       )}
 
-      <AnimatePresence mode="wait">
       {step === "landing" ? (
         <motion.section
           key="landing"
           className="mx-auto w-full max-w-2xl"
           initial={{ opacity: 0, y: 16, filter: "blur(10px)" }}
           animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-          exit={{ opacity: 0, y: -12, filter: "blur(8px)" }}
           transition={{ duration: 0.28, ease: "easeOut" }}
         >
           <div className="rounded-3xl border border-[#f59e0b]/25 bg-[#0c0a09]/80 p-5 shadow-soft backdrop-blur-2xl">
@@ -1870,7 +1927,6 @@ export default function Page() {
           className="grid w-full gap-4 md:grid-cols-2"
           initial={{ opacity: 0, scale: 0.98, filter: "blur(10px)" }}
           animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-          exit={{ opacity: 0, scale: 1.02, filter: "blur(12px)" }}
           transition={{ duration: 0.35, ease: "easeOut" }}
         >
           <div className="glass relative overflow-hidden p-3">
@@ -2031,7 +2087,7 @@ export default function Page() {
               uploadRef.current?.click();
             }}
             disabled={busy}
-            className="btn-primary fab-glow fixed bottom-5 right-5 z-30 rounded-full px-6 py-3 md:static md:col-span-2 md:w-full md:rounded-2xl"
+            className="btn-primary fab-glow w-full rounded-2xl px-6 py-3 md:col-span-2"
           >
             {busy ? "Processing..." : !cameraError && cameraReady ? "Capture & Scan Receipt" : "Upload & Scan Receipt"}
           </MagneticButton>
@@ -2042,7 +2098,6 @@ export default function Page() {
           className="flex w-full flex-col gap-4 pb-32 lg:flex-row lg:items-start lg:pb-0"
           initial={{ opacity: 0, scale: 0.97, filter: "blur(12px)" }}
           animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-          exit={{ opacity: 0, scale: 1.02, filter: "blur(12px)" }}
           transition={{ duration: 0.35, ease: "easeOut" }}
         >
           <aside className="hidden lg:block lg:sticky lg:top-4 lg:self-start lg:w-[22%]">
@@ -2274,6 +2329,11 @@ export default function Page() {
               <p className="mt-2 text-[11px] text-slate-400">
                 Unallocated charges: Rs {Math.max(0, Number((summary?.unclaimed_total || 0) - (summary?.unclaimed_item_total || 0))).toFixed(2)}
               </p>
+              {Math.abs(uiItemSubtotal - parsedItemsSubtotal) > 1 && (
+                <div className="mt-2 rounded-xl border border-amber-400/35 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                  Parsed items (Rs {parsedItemsSubtotal.toFixed(2)}) differ from receipt subtotal (Rs {uiItemSubtotal.toFixed(2)}) by Rs {Math.abs(uiItemSubtotal - parsedItemsSubtotal).toFixed(2)}. Add or edit missing item(s).
+                </div>
+              )}
               {(summary?.tax_breakdown || []).length > 0 && (
                 <div className="mt-3 rounded-xl border border-white/10 bg-slate-900/50 p-2">
                   <p className="mb-1 text-xs font-semibold text-slate-200">Tax Breakdown</p>
@@ -2288,43 +2348,9 @@ export default function Page() {
                 </div>
               )}
             </div>
-            <div className="glass aurora-border p-4 transition duration-300 hover:-translate-y-1 hover:shadow-[0_0_20px_rgba(245,158,11,0.3)]">
-              <h3 className="mb-2 text-sm font-semibold text-slate-200">Invite</h3>
-              <div className="space-y-2">
-                <input
-                  className="field-input w-full text-xs"
-                  value={joinUrl || "Scan first to generate join link"}
-                  readOnly
-                />
-                <MagneticButton
-                  type="button"
-                  className="btn-secondary w-full min-h-[44px] px-6"
-                  onClick={copyJoinLink}
-                  disabled={!joinUrl}
-                >
-                  {shareCopied ? "Copied" : "Copy Join Link"}
-                </MagneticButton>
-                {joinQrUrl && (
-                  <div className="flex justify-center rounded-xl border border-white/10 bg-slate-900/60 p-2">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={joinQrUrl} alt="Lobby QR" className="h-40 w-40 rounded-lg object-contain" />
-                  </div>
-                )}
-                {isHost && (
-                  <button
-                    type="button"
-                    onClick={closeTable}
-                    className="mt-6 w-full rounded-xl border border-rose-500/30 bg-rose-500/10 py-3 font-bold tracking-wide text-rose-500 transition-all hover:scale-[0.98] hover:bg-rose-500/20 hover:shadow-[0_0_20px_rgba(244,63,94,0.3)] active:scale-95"
-                  >
-                    Close Table
-                  </button>
-                )}
-              </div>
-            </div>
           </motion.aside>
         </motion.section>
       )}
-      </AnimatePresence>
 
       {step === "lobby" && (
         <motion.div
@@ -2360,7 +2386,7 @@ export default function Page() {
           </div>
         </button>
       )}
-      {step === "lobby" && (
+      {step === "lobby" && appRole === "host" && (
         <button
           type="button"
           onClick={backToScanner}
@@ -2450,6 +2476,72 @@ export default function Page() {
                 >
                   Confirm
                 </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {isInviteModalOpen && step === "lobby" && (
+          <motion.div
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setIsInviteModalOpen(false)}
+          >
+            <motion.div
+              className="w-full max-w-md rounded-3xl border border-white/20 bg-stone-950/90 p-5 shadow-soft backdrop-blur-2xl"
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-4 flex items-center justify-between">
+                <h3 className="text-base font-semibold text-white">Invite to Lobby</h3>
+                <button
+                  type="button"
+                  className="btn-secondary rounded-full px-3 py-1 text-xs"
+                  onClick={() => setIsInviteModalOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
+              <div className="space-y-3 text-center">
+                {joinUrl ? (
+                  <div className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-4 shadow-[0_0_20px_rgba(245,158,11,0.3)]">
+                    <QRCode value={joinUrl} size={184} style={{ width: 184, height: 184, display: "block" }} />
+                  </div>
+                ) : joinQrUrl ? (
+                  <div className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-3">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={joinQrUrl} alt="Lobby QR" className="h-44 w-44 rounded-lg object-contain" />
+                  </div>
+                ) : null}
+                <input
+                  className="field-input w-full text-xs"
+                  value={joinUrl || "Scan first to generate join link"}
+                  readOnly
+                />
+                <MagneticButton
+                  type="button"
+                  className="btn-secondary w-full min-h-[44px] px-6"
+                  onClick={copyJoinLink}
+                  disabled={!joinUrl}
+                >
+                  {shareCopied ? "Copied" : "Copy Join Link"}
+                </MagneticButton>
+                {isHost && (
+                  <button
+                    type="button"
+                    onClick={closeTable}
+                    className="mt-2 w-full rounded-xl border border-rose-500/30 bg-rose-500/10 py-3 font-bold tracking-wide text-rose-500 transition-all hover:scale-[0.98] hover:bg-rose-500/20 hover:shadow-[0_0_20px_rgba(244,63,94,0.3)] active:scale-95"
+                  >
+                    Close Table
+                  </button>
+                )}
               </div>
             </motion.div>
           </motion.div>

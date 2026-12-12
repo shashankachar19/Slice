@@ -1,8 +1,9 @@
 "use client";
 
-import { motion, useMotionValue, useSpring } from "framer-motion";
+import { AnimatePresence, motion, useMotionValue, useSpring } from "framer-motion";
 import { Suspense, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
+import QRCode from "react-qr-code";
 
 type ScanItem = {
   id: string;
@@ -14,6 +15,8 @@ type ScanItem = {
 };
 
 type Summary = {
+  item_subtotal?: number;
+  extra_charges?: number;
   grand_total: number;
   claimed_total: number;
   unclaimed_total: number;
@@ -21,6 +24,8 @@ type Summary = {
     string,
     {
       user_name: string;
+      base_total?: number;
+      extra_share?: number;
       total: number;
       items: { item_id: string; quantity: number; amount: number; name: string }[];
     }
@@ -126,6 +131,7 @@ function JoinPageContent() {
   const [passcode, setPasscode] = useState(search.get("passcode") || "");
   const [userName, setUserName] = useState("");
   const [userId, setUserId] = useState("");
+  const [sessionToken, setSessionToken] = useState("");
   const [joined, setJoined] = useState(false);
   const [items, setItems] = useState<ScanItem[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -133,6 +139,13 @@ function JoinPageContent() {
   const [itemFilter, setItemFilter] = useState<"all" | "unclaimed" | "partial" | "claimed">("all");
   const [billImage, setBillImage] = useState<string | null>(null);
   const [isBillViewerOpen, setIsBillViewerOpen] = useState(false);
+  const [isTotalModalOpen, setIsTotalModalOpen] = useState(false);
+  const [isSettled, setIsSettled] = useState(false);
+  const [claimConfirm, setClaimConfirm] = useState<{
+    item: ScanItem;
+    quantity: number;
+    label: string;
+  } | null>(null);
   const [showAddItem, setShowAddItem] = useState(false);
   const [addDraft, setAddDraft] = useState({
     name: "",
@@ -160,10 +173,31 @@ function JoinPageContent() {
     return map;
   }, [summary, userId]);
 
+  const myBaseTotal = useMemo(() => {
+    if (!summary || !userId) return 0;
+    const u = summary.users?.[userId];
+    if (!u) return 0;
+    if (typeof u.base_total === "number") return Number(u.base_total);
+    return (u.items || []).reduce((acc, it) => acc + Number(it.amount || 0), 0);
+  }, [summary, userId]);
+
+  const myExtraShare = useMemo(() => {
+    if (!summary || !userId) return 0;
+    const u = summary.users?.[userId];
+    if (!u) return 0;
+    if (typeof u.extra_share === "number") return Number(u.extra_share);
+    return Math.max(0, Number(u.total || 0) - myBaseTotal);
+  }, [summary, userId, myBaseTotal]);
+
   const myTotal = useMemo(() => {
     if (!summary || !userId) return 0;
     return Number(summary.users?.[userId]?.total || 0);
   }, [summary, userId]);
+
+  const upiString = useMemo(
+    () => `upi://pay?pa=demo@upi&pn=SliceHost&am=${Number(myTotal).toFixed(2)}&cu=INR`,
+    [myTotal]
+  );
 
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
@@ -229,6 +263,7 @@ function JoinPageContent() {
     }
     const data = await res.json();
     setUserId(data.user_id);
+    setSessionToken(data.session_token || "");
     setJoined(true);
     setStatus(`Joined as ${data.user_name}`);
     localStorage.setItem(`slice_join_user_${lobbyId}`, JSON.stringify(data));
@@ -238,16 +273,28 @@ function JoinPageContent() {
   }
 
   async function claimItem(item: ScanItem) {
-    if (!lobbyId || !passcode || !userId) return;
+    if (!lobbyId || !passcode || !userId) {
+      setStatus("Join the lobby first to claim items");
+      return;
+    }
     const now = claimsByItem[item.id] || { total: 0, mine: 0, others: [] };
     const next = now.mine >= item.quantity ? 0 : Math.min(now.mine + 1, item.quantity);
     const actionLabel = next === 0 ? "unclaim" : `set claim to ${next}`;
-    if (!window.confirm(`Confirm ${actionLabel} for "${item.name}"?`)) return;
+    setClaimConfirm({ item, quantity: next, label: actionLabel });
+  }
+
+  async function confirmClaimAction() {
+    if (!claimConfirm || !lobbyId || !passcode || !userId) return;
+    const { item, quantity: next } = claimConfirm;
+    setClaimConfirm(null);
     if ("vibrate" in navigator) navigator.vibrate(10);
+
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sessionToken) headers["Authorization"] = `Bearer ${sessionToken}`;
 
     const res = await fetch(`${API_BASE}/claim-item`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         lobby_id: lobbyId,
         user_id: userId,
@@ -257,11 +304,31 @@ function JoinPageContent() {
       }),
     });
     if (!res.ok) {
-      setStatus("Claim failed");
+      const err = await res.json().catch(() => ({}));
+      setStatus(err.error || err.detail || "Claim failed");
+      await refreshSummary();
       return;
     }
     setStatus(`${item.name}: ${next}/${item.quantity}`);
     await refreshSummary();
+  }
+
+  async function settleMyShare() {
+    setIsSettled(true);
+    try {
+      const confettiMod = await import("canvas-confetti");
+      const confetti = confettiMod.default;
+      confetti({
+        particleCount: 120,
+        spread: 72,
+        startVelocity: 36,
+        scalar: 1.0,
+        origin: { y: 0.65 },
+        colors: ["#f59e0b", "#fbbf24"],
+      });
+    } catch {
+      // Confetti is optional for this interaction.
+    }
   }
 
   async function addMissingItem() {
@@ -273,9 +340,12 @@ function JoinPageContent() {
       setStatus("Enter valid name, quantity, and price/cost");
       return;
     }
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (sessionToken) headers["Authorization"] = `Bearer ${sessionToken}`;
+
     const res = await fetch(`${API_BASE}/lobby/${lobbyId}/item-add`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         lobby_passcode: passcode,
         actor_user_id: userId,
@@ -327,6 +397,10 @@ function JoinPageContent() {
   }, []);
 
   useEffect(() => {
+    if (!isTotalModalOpen) setIsSettled(false);
+  }, [isTotalModalOpen]);
+
+  useEffect(() => {
     if (!lobbyId || !passcode) return;
     loadItems();
     refreshSummary();
@@ -337,6 +411,7 @@ function JoinPageContent() {
         const parsed = JSON.parse(saved);
         setUserId(parsed.user_id || "");
         setUserName(parsed.user_name || "");
+        setSessionToken(parsed.session_token || "");
         setJoined(Boolean(parsed.user_id));
       } catch {
         // ignore parse errors
@@ -361,13 +436,13 @@ function JoinPageContent() {
   }, [lobbyId, passcode]);
 
   return (
-    <main className={`mx-auto max-w-3xl p-4 md:p-6 ${joined ? "pb-24 md:pb-6" : ""}`}>
+    <main className={`mx-auto max-w-3xl overflow-x-hidden p-4 md:p-6 ${joined ? "pb-32 md:pb-10" : ""}`}>
       <header className="glass mb-4 flex flex-col gap-3 p-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-xl font-semibold text-white md:text-2xl">Slice Lobby</h1>
           <p className="text-sm text-slate-300">Participant view: join and claim your items</p>
         </div>
-        <div className="status-pill">{status}</div>
+        <div className="status-pill max-w-full truncate">{status}</div>
       </header>
 
       {!joined ? (
@@ -415,15 +490,15 @@ function JoinPageContent() {
 
       <section className="mb-4 grid grid-cols-3 gap-2 text-center text-xs">
         <div className="glass p-3">
-          <p className="text-slate-500">Grand</p>
+          <p className="text-slate-400">Grand</p>
           <p className="font-semibold">Rs {(summary?.grand_total || 0).toFixed(2)}</p>
         </div>
         <div className="glass p-3">
-          <p className="text-slate-500">Claimed</p>
+          <p className="text-slate-400">Claimed</p>
           <p className="font-semibold">Rs {(summary?.claimed_total || 0).toFixed(2)}</p>
         </div>
         <div className="glass p-3">
-          <p className="text-slate-500">Left</p>
+          <p className="text-slate-400">Left</p>
           <p className="font-semibold">Rs {(summary?.unclaimed_total || 0).toFixed(2)}</p>
         </div>
       </section>
@@ -569,11 +644,11 @@ function JoinPageContent() {
                   {item.category || "other"}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-xs text-slate-600">
+              <div className="flex items-center justify-between text-xs text-slate-300">
                 <span>
                   Qty {item.quantity} | Rs {item.cost}
                 </span>
-                <span>
+                <span className="text-amber-200">
                   You: {claim.mine}/{item.quantity}
                 </span>
               </div>
@@ -582,7 +657,7 @@ function JoinPageContent() {
                   {claim.others.map((name) => (
                     <span
                       key={name}
-                      className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] text-slate-700"
+                      className="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] text-slate-200"
                     >
                       {name}
                     </span>
@@ -592,13 +667,14 @@ function JoinPageContent() {
               <div className="mt-2">
                 <MagneticButton
                   type="button"
+                  disabled={!joined || blockedByOthers}
                   onClick={(e) => {
                     e.stopPropagation();
                     claimItem(item);
                   }}
-                  className="btn-primary rounded-full px-3 py-1 text-xs"
+                  className="btn-primary w-full rounded-full px-3 py-2 text-xs sm:w-auto sm:py-1"
                 >
-                  {claim.mine > 0 ? "Update/Unclaim" : "Claim"}
+                  {blockedByOthers ? "Fully Claimed" : claim.mine > 0 ? "Update / Unclaim" : "Claim"}
                 </MagneticButton>
               </div>
             </motion.div>
@@ -661,25 +737,169 @@ function JoinPageContent() {
       )}
 
       {joined && (
-        <div className="fixed inset-x-3 bottom-3 z-40 rounded-2xl border border-white/10 bg-slate-950/85 p-3 shadow-lg backdrop-blur md:hidden">
+        <div className="fixed inset-x-3 bottom-3 z-40 rounded-2xl border border-amber-300/25 bg-slate-950/90 p-3 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] shadow-lg backdrop-blur-xl md:static md:mt-4">
           <div className="mb-2 flex items-center justify-between text-sm">
             <span className="text-slate-300">My Total</span>
-            <span className="font-semibold text-emerald-300">Rs {myTotal.toFixed(2)}</span>
+            <span className="font-price text-lg font-semibold text-emerald-300">Rs {myTotal.toFixed(2)}</span>
           </div>
-          <button
-            type="button"
-            className="btn-secondary w-full"
-            onClick={async () => {
-              await loadItems();
-              await refreshSummary();
-              await loadLobbyState();
-              setStatus("Synced");
-            }}
-          >
-            Sync
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className="btn-primary w-full"
+              onClick={() => setIsTotalModalOpen(true)}
+            >
+              Settle &amp; Pay
+            </button>
+            <button
+              type="button"
+              className="btn-secondary w-full"
+              onClick={async () => {
+                await loadItems();
+                await refreshSummary();
+                await loadLobbyState();
+                setStatus("Synced");
+              }}
+            >
+              Sync
+            </button>
+          </div>
         </div>
       )}
+
+      <AnimatePresence>
+        {claimConfirm && (
+          <motion.div
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setClaimConfirm(null)}
+          >
+            <motion.div
+              className="w-full max-w-sm rounded-3xl border border-white/15 bg-[#0c0a09]/95 p-5 shadow-soft backdrop-blur-2xl"
+              initial={{ opacity: 0, scale: 0.94 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 className="text-base font-semibold text-white">Confirm Claim</h3>
+              <p className="mt-2 text-sm text-slate-300">
+                {`Confirm ${claimConfirm.label} for "${claimConfirm.item.name}"?`}
+              </p>
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="btn-ghost rounded-xl px-4 py-2"
+                  onClick={() => setClaimConfirm(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="rounded-xl bg-[#f59e0b] px-4 py-2 text-sm font-semibold text-stone-950 transition hover:shadow-[0_0_15px_#f59e0b]"
+                  onClick={confirmClaimAction}
+                >
+                  Confirm
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {isTotalModalOpen && (
+          <motion.div
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setIsTotalModalOpen(false)}
+          >
+            <motion.div
+              className="w-full max-w-md rounded-3xl border border-white/20 bg-stone-950/95 p-4 shadow-soft backdrop-blur-2xl"
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-base font-semibold text-white">Your Breakdown</h3>
+                <button
+                  type="button"
+                  className="btn-secondary rounded-full px-3 py-1 text-xs"
+                  onClick={() => setIsTotalModalOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
+              <AnimatePresence mode="wait">
+                {!isSettled ? (
+                  <motion.div
+                    key="breakdown-view"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -10 }}
+                    transition={{ duration: 0.2, ease: "easeOut" }}
+                    className="space-y-2 text-sm"
+                  >
+                    <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/5 p-2">
+                      <span className="text-slate-300">Subtotal</span>
+                      <span className="font-price text-emerald-200">Rs {myBaseTotal.toFixed(2)}</span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-xl border border-amber-300/20 bg-amber-500/10 p-2">
+                      <span className="text-amber-100">Extra Charges</span>
+                      <span className="font-price text-amber-200">Rs {myExtraShare.toFixed(2)}</span>
+                    </div>
+                    <div className="flex items-center justify-between rounded-xl border border-amber-300/25 bg-amber-500/10 p-2 shadow-[inset_0_0_15px_rgba(245,158,11,0.2)]">
+                      <span className="font-semibold text-amber-100">Payable</span>
+                      <span className="font-price text-base font-bold text-amber-200">Rs {myTotal.toFixed(2)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={settleMyShare}
+                      className="mt-4 w-full rounded-xl bg-[#f59e0b] py-3 font-bold text-black transition hover:shadow-[0_0_20px_rgba(245,158,11,0.4)]"
+                    >
+                      Settle My Share
+                    </button>
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key="settled-view"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -10 }}
+                    transition={{ duration: 0.22, ease: "easeOut" }}
+                    className="space-y-4 text-center"
+                  >
+                    <h4 className="text-2xl font-black text-emerald-300 drop-shadow-[0_0_14px_rgba(16,185,129,0.45)]">
+                      Share Settled!
+                    </h4>
+                    <div className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-4 shadow-[0_0_20px_rgba(245,158,11,0.3)]">
+                      <QRCode value={upiString} size={200} style={{ width: 200, height: 200, display: "block" }} />
+                    </div>
+                    <p className="text-xs text-slate-300">Scan this UPI QR and pay host: Rs {myTotal.toFixed(2)}</p>
+                    <a
+                      href={upiString}
+                      className="block w-full rounded-xl bg-[#f59e0b] py-3 text-sm font-bold text-black transition hover:shadow-[0_0_20px_rgba(245,158,11,0.4)]"
+                    >
+                      Open UPI App (Rs {myTotal.toFixed(2)})
+                    </a>
+                    <button
+                      type="button"
+                      className="w-full rounded-xl border border-white/20 bg-white/5 py-3 font-semibold text-white transition hover:bg-white/10"
+                      onClick={() => setIsTotalModalOpen(false)}
+                    >
+                      Close
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 }

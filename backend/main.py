@@ -1,7 +1,6 @@
-from fastapi import FastAPI, File, UploadFile, Query, HTTPException, Header
+from fastapi import FastAPI, File, UploadFile, Query, HTTPException, Header, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from paddleocr import PaddleOCR
 import asyncio
 import cv2
 import numpy as np
@@ -9,21 +8,48 @@ import re
 import os
 import json
 import base64
+import binascii
 import hashlib
 import hmac
 import secrets
+import threading
+import time
 import urllib.request
 import urllib.error
 import uuid
 import sqlite3
 import math
-from collections import defaultdict
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from collections import defaultdict, deque
+from datetime import datetime, timezone, timedelta
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
-app = FastAPI()
-lobby_locks = defaultdict(asyncio.Lock)
+from contextlib import asynccontextmanager
+
+_cleanup_task: Optional[asyncio.Task] = None  # type: ignore[type-arg]
+
+
+async def _lobby_cleanup_loop() -> None:
+    """Defined later in the file; forward-declared for lifespan reference."""
+    raise NotImplementedError  # overwritten below
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI):
+    """Startup/shutdown lifecycle for the app."""
+    global _cleanup_task
+    _cleanup_task = asyncio.create_task(_lobby_cleanup_loop())
+    yield
+    if _cleanup_task and not _cleanup_task.done():
+        _cleanup_task.cancel()
+        try:
+            await _cleanup_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(lifespan=_lifespan)
+lobby_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 def load_dotenv_file() -> None:
@@ -67,12 +93,29 @@ app.add_middleware(
     allow_origins=CORS_ALLOW_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Lobby-Passcode"],
+    allow_headers=["Content-Type", "X-Lobby-Passcode", "Authorization"],
 )
 
-print("Loading PaddleOCR...")
-ocr = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
-print("PaddleOCR Ready! - Waiting for Bill...")
+print("PaddleOCR will load on first scan request...")
+_ocr_instance: Any = None
+_ocr_lock = threading.Lock()
+
+
+def get_ocr() -> Any:
+    """Lazy-init PaddleOCR.
+
+    Module import (e.g. for unit tests) shouldn't pay the model load cost
+    or require paddleocr to be installed.
+    """
+    global _ocr_instance
+    if _ocr_instance is not None:
+        return _ocr_instance
+    with _ocr_lock:
+        if _ocr_instance is not None:
+            return _ocr_instance
+        from paddleocr import PaddleOCR  # imported lazily
+        _ocr_instance = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+    return _ocr_instance
 
 CURRENCY_PATTERN = re.compile(
     r"(?:\u20B9|Rs\.?|INR|\$)?\s*(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{2}))?(?!\d)"
@@ -98,6 +141,12 @@ STRUCTURED_ITEM_UNIT_TOTAL_PATTERN = re.compile(
     r"^(?P<name>[A-Za-z][A-Za-z0-9 &()/+\-]{1,}?)\s+"
     r"(?P<unit>\d+(?:\.\d{1,2})?)\s+"
     r"(?P<total>\d+(?:\.\d{1,2})?)\s*$"
+)
+# Pattern: "4 x Veg Biryani 360.00" or "4 x Veg Biryani ₹360.00"
+QTY_X_NAME_PRICE_PATTERN = re.compile(
+    r"^(?P<qty>\d+(?:\.\d{1,3})?)\s*[xX*]\s*"
+    r"(?P<name>[A-Za-z][A-Za-z0-9 &()/+\-]{1,}?)\s+"
+    r"(?:\u20B9|Rs\.?|INR|\$)?\s*(?P<total>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)\s*$"
 )
 QTY_PATTERN = re.compile(r"(?i)\b(?:qty|quantity)\s*[:=-]?\s*(\d+(?:\.\d+)?)\b")
 MULTIPLY_QTY_PATTERN = re.compile(r"(?i)\b(\d+(?:\.\d+)?)\s*[x*]\b")
@@ -160,12 +209,16 @@ NON_MENU_ITEM_NAME_PATTERN = re.compile(
     r")\b"
 )
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_TIMEOUT_SEC = float(os.getenv("GEMINI_TIMEOUT_SEC", "12"))
-APP_VERSION = "0.4.0"
+GEMINI_TIMEOUT_SEC = float(os.getenv("GEMINI_TIMEOUT_SEC", "25"))
+APP_VERSION = "0.5.0"
 DB_PATH = os.path.join(os.path.dirname(__file__), "app.db")
 FRONTEND_PAGE = os.path.join(os.path.dirname(__file__), "frontend", "index.html")
+RECEIPTS_DIR = os.path.join(os.path.dirname(__file__), "receipt_storage")
+os.makedirs(RECEIPTS_DIR, exist_ok=True)
+MAX_RECEIPT_BYTES = int(os.getenv("MAX_RECEIPT_BYTES", str(5 * 1024 * 1024)))
+MAX_SCAN_BYTES = int(os.getenv("MAX_SCAN_BYTES", str(8 * 1024 * 1024)))
 PASSCODE_HASH_PREFIX = "pbkdf2_sha256$"
 PASSCODE_HASH_ITERATIONS = int(os.getenv("PASSCODE_HASH_ITERATIONS", "390000"))
 
@@ -253,12 +306,50 @@ OTHER_OPTION_HINTS = {
     "side": {"water", "papad", "salad", "pickle", "curd", "raita"},
 }
 
-LOBBIES: Dict[str, Dict[str, Any]] = {}
+LOBBY_TTL_SECONDS = int(os.getenv("LOBBY_TTL_SECONDS", str(24 * 60 * 60)))
+LOBBY_CLEANUP_INTERVAL_SECONDS = int(os.getenv("LOBBY_CLEANUP_INTERVAL_SECONDS", str(15 * 60)))
+
+SCAN_RATE_LIMIT_PER_MIN = int(os.getenv("SCAN_RATE_LIMIT_PER_MIN", "10"))
+_scan_request_log: Dict[str, Deque[float]] = defaultdict(deque)
+_scan_rate_lock = threading.Lock()
+
+
+def _client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "anonymous"
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "anonymous"
+    client = request.client
+    return client.host if client else "anonymous"
+
+
+def enforce_scan_rate_limit(request: Optional[Request]) -> None:
+    if SCAN_RATE_LIMIT_PER_MIN <= 0:
+        return
+    ip = _client_ip(request)
+    now = time.monotonic()
+    window_start = now - 60.0
+    with _scan_rate_lock:
+        bucket = _scan_request_log[ip]
+        while bucket and bucket[0] < window_start:
+            bucket.popleft()
+        if len(bucket) >= SCAN_RATE_LIMIT_PER_MIN:
+            retry_after = max(1, int(60 - (now - bucket[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="Too many scan requests, slow down",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
 
 
 def get_db_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    # Foreign keys are off by default in SQLite, but we want cascade deletes to
+    # work, so turn them on for every connection.
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -298,7 +389,8 @@ def init_db() -> None:
                 category_source TEXT,
                 other_subcategory TEXT,
                 other_category_options_json TEXT,
-                PRIMARY KEY (lobby_id, item_id)
+                PRIMARY KEY (lobby_id, item_id),
+                FOREIGN KEY (lobby_id) REFERENCES lobbies(id) ON DELETE CASCADE
             )
             """
         )
@@ -308,7 +400,8 @@ def init_db() -> None:
                 lobby_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 user_name TEXT NOT NULL,
-                PRIMARY KEY (lobby_id, user_id)
+                PRIMARY KEY (lobby_id, user_id),
+                FOREIGN KEY (lobby_id) REFERENCES lobbies(id) ON DELETE CASCADE
             )
             """
         )
@@ -319,88 +412,102 @@ def init_db() -> None:
                 item_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
                 quantity REAL NOT NULL,
-                PRIMARY KEY (lobby_id, item_id, user_id)
+                PRIMARY KEY (lobby_id, item_id, user_id),
+                FOREIGN KEY (lobby_id) REFERENCES lobbies(id) ON DELETE CASCADE
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                lobby_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (lobby_id, user_id),
+                FOREIGN KEY (lobby_id) REFERENCES lobbies(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash)")
         conn.commit()
 
 
 class ItemPayload(BaseModel):
-    id: Optional[str] = None
-    name: str
-    quantity: float = 1
-    unit_price: float = 0
-    cost: float
-    category: Optional[str] = None
-    category_confidence: Optional[float] = None
+    id: Optional[str] = Field(default=None, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    quantity: float = Field(default=1, gt=0, le=999)
+    unit_price: float = Field(default=0, ge=0, le=1_000_000)
+    cost: float = Field(ge=0, le=10_000_000)
+    category: Optional[str] = Field(default=None, max_length=32)
+    category_confidence: Optional[float] = Field(default=None, ge=0, le=1)
     other_category_options: Optional[List[str]] = None
 
 
 class CreateLobbyRequest(BaseModel):
-    lobby_name: Optional[str] = None
+    lobby_name: Optional[str] = Field(default=None, max_length=120)
     lobby_passcode: str = Field(min_length=4, max_length=32)
-    items: List[ItemPayload] = Field(default_factory=list)
-    receipt_image: Optional[str] = None
+    items: List[ItemPayload] = Field(default_factory=list, max_length=200)
+    receipt_image: Optional[str] = Field(default=None, max_length=8_000_000)
     receipt_totals: Optional[Dict[str, Any]] = None
 
 
 class JoinLobbyRequest(BaseModel):
-    user_name: str
-    lobby_passcode: str
+    user_name: str = Field(min_length=1, max_length=60)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
 
 
 class ClaimItemRequest(BaseModel):
-    user_id: str
-    item_id: str
-    quantity: float = 1
-    lobby_passcode: str
+    user_id: str = Field(min_length=1, max_length=64)
+    item_id: str = Field(min_length=1, max_length=64)
+    quantity: float = Field(default=1, ge=0, le=999)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
 
 
 class ClaimItemDirectRequest(BaseModel):
-    lobby_id: str
-    user_id: str
-    item_id: str
-    quantity: float = 1
-    lobby_passcode: str
+    lobby_id: str = Field(min_length=1, max_length=64)
+    user_id: str = Field(min_length=1, max_length=64)
+    item_id: str = Field(min_length=1, max_length=64)
+    quantity: float = Field(default=1, ge=0, le=999)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
 
 
 class ItemCategoryUpdateRequest(BaseModel):
-    item_id: str
-    category: str
-    other_subcategory: Optional[str] = None
-    lobby_passcode: str
-    actor_user_id: Optional[str] = None
+    item_id: str = Field(min_length=1, max_length=64)
+    category: str = Field(min_length=1, max_length=32)
+    other_subcategory: Optional[str] = Field(default=None, max_length=32)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
+    actor_user_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class LobbyItemUpdateRequest(BaseModel):
-    item_id: str
-    lobby_passcode: str
-    actor_user_id: Optional[str] = None
-    name: Optional[str] = None
-    quantity: Optional[float] = None
-    unit_price: Optional[float] = None
-    cost: Optional[float] = None
-    category: Optional[str] = None
-    other_subcategory: Optional[str] = None
+    item_id: str = Field(min_length=1, max_length=64)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
+    actor_user_id: Optional[str] = Field(default=None, max_length=64)
+    name: Optional[str] = Field(default=None, max_length=200)
+    quantity: Optional[float] = Field(default=None, gt=0, le=999)
+    unit_price: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    cost: Optional[float] = Field(default=None, ge=0, le=10_000_000)
+    category: Optional[str] = Field(default=None, max_length=32)
+    other_subcategory: Optional[str] = Field(default=None, max_length=32)
 
 
 class ClaimResetRequest(BaseModel):
-    item_id: str
-    lobby_passcode: str
-    user_id: Optional[str] = None
-    actor_user_id: Optional[str] = None
+    item_id: str = Field(min_length=1, max_length=64)
+    lobby_passcode: str = Field(min_length=4, max_length=32)
+    user_id: Optional[str] = Field(default=None, max_length=64)
+    actor_user_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class AddLobbyItemRequest(BaseModel):
-    lobby_passcode: str
-    actor_user_id: str
-    name: str
-    quantity: float = 1
-    unit_price: float = 0
-    cost: Optional[float] = None
-    category: Optional[str] = None
-    other_subcategory: Optional[str] = None
+    lobby_passcode: str = Field(min_length=4, max_length=32)
+    actor_user_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    quantity: float = Field(default=1, gt=0, le=999)
+    unit_price: float = Field(default=0, ge=0, le=1_000_000)
+    cost: Optional[float] = Field(default=None, ge=0, le=10_000_000)
+    category: Optional[str] = Field(default=None, max_length=32)
+    other_subcategory: Optional[str] = Field(default=None, max_length=32)
 
 
 init_db()
@@ -575,6 +682,23 @@ def clean_name(line_text: str) -> str:
 
 
 def parse_structured_item(line_text: str) -> Optional[Dict[str, Any]]:
+    # Check "qty x name price" pattern first (e.g., "4 x Veg Biryani 360.00")
+    qxn_match = QTY_X_NAME_PRICE_PATTERN.match(line_text)
+    if qxn_match:
+        name = clean_name(qxn_match.group("name"))
+        if len(name) >= 2:
+            quantity_raw = float(qxn_match.group("qty"))
+            cost = round(float(qxn_match.group("total").replace(",", "")), 2)
+            if quantity_raw > 0 and cost >= 0.5:
+                quantity: Any = int(round(quantity_raw)) if abs(quantity_raw - round(quantity_raw)) < 0.01 else quantity_raw
+                unit_price = round(cost / float(quantity), 2)
+                return {
+                    "name": name,
+                    "quantity": quantity,
+                    "unit_price": unit_price,
+                    "cost": cost,
+                }
+
     match = STRUCTURED_ITEM_QTY_FIRST_PATTERN.match(line_text)
     mode = "qty_first"
     if not match:
@@ -934,8 +1058,9 @@ def detect_bill_totals(raw_lines: List[str]) -> Dict[str, Any]:
             tax_total += amount
             label = re.sub(r"\s+", " ", line).strip()
             tax_breakdown.append({"name": label, "amount": round(amount, 2)})
-            if "service charge" in lower or "service tax" in lower:
-                service_charge += amount
+            # Note: "service tax" is a tax category, not a service-charge line. The
+            # dedicated "service charge" branch below handles that case so we don't
+            # double-count the same amount in both tax_total and service_charge.
             continue
 
         if "service charge" in lower and amount is not None:
@@ -1025,13 +1150,24 @@ def call_gemini_fallback(image_data: bytes) -> Optional[Dict[str, Any]]:
         return None
 
     prompt = (
-        "Extract receipt line items from the image.\n"
+        "Extract ALL receipt line items and receipt totals accurately from the image.\n"
         "Return ONLY JSON with this exact shape:\n"
         "{\n"
         '  "items":[{"name":"...", "quantity":1, "unit_price":10.0, "cost":10.0}],\n'
+        '  "totals":{\n'
+        '    "subtotal": 0.0,\n'
+        '    "tax_total": 0.0,\n'
+        '    "service_charge": 0.0,\n'
+        '    "round_off": 0.0,\n'
+        '    "grand_total": 0.0,\n'
+        '    "tax_breakdown":[{"name":"CGST 2.5%", "amount":0.0}]\n'
+        "  },\n"
         '  "needs_review":[{"line":"...", "reason":"..."}]\n'
         "}\n"
-        "Rules: quantity numeric, unit_price numeric, cost numeric (line total)."
+        "Rules: include every menu item (do not drop wrapped multi-line names), quantity numeric, "
+        "unit_price numeric, cost numeric (line total = quantity * unit_price). "
+        "Keep tax/service/round_off/subtotal/grand_total out of items and put them in totals. "
+        "round_off may be negative (e.g. -0.16)."
     )
 
     payload = {
@@ -1047,7 +1183,11 @@ def call_gemini_fallback(image_data: bytes) -> Optional[Dict[str, Any]]:
                     },
                 ]
             }
-        ]
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+        },
     }
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
@@ -1062,10 +1202,11 @@ def call_gemini_fallback(image_data: bytes) -> Optional[Dict[str, Any]]:
     try:
         with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT_SEC) as response:
             body = response.read().decode("utf-8")
-    except urllib.error.URLError:
-        return None
-    except Exception:
-        return None
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="ignore")[:240]
+        raise RuntimeError(f"Gemini HTTP {err.code}: {err_body}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Gemini URL error: {err.reason}") from err
 
     try:
         parsed = json.loads(body)
@@ -1104,11 +1245,45 @@ def call_gemini_fallback(image_data: bytes) -> Optional[Dict[str, Any]]:
     if not isinstance(needs_review, list):
         needs_review = []
 
-    return {"items": enrich_items_with_category(normalized_items), "needs_review": needs_review}
+    raw_totals = data.get("totals") if isinstance(data.get("totals"), dict) else {}
+    gemini_totals: Dict[str, Any] = {}
+    sub_val = parse_float_or_none(raw_totals.get("subtotal"))
+    grand_val = parse_float_or_none(raw_totals.get("grand_total"))
+    tax_val = parse_float_or_none(raw_totals.get("tax_total"))
+    svc_val = parse_float_or_none(raw_totals.get("service_charge"))
+    round_val = parse_float_or_none(raw_totals.get("round_off"))
+    if sub_val is not None and sub_val > 0:
+        gemini_totals["detected_subtotal"] = round(sub_val, 2)
+    if grand_val is not None and grand_val > 0:
+        gemini_totals["detected_grand_total"] = round(grand_val, 2)
+    if tax_val is not None and tax_val > 0:
+        gemini_totals["detected_tax_total"] = round(tax_val, 2)
+    if svc_val is not None and svc_val > 0:
+        gemini_totals["detected_service_charge"] = round(svc_val, 2)
+    if round_val is not None and abs(round_val) > 0:
+        gemini_totals["detected_round_off"] = round(round_val, 2)
+    raw_tb = raw_totals.get("tax_breakdown")
+    if isinstance(raw_tb, list) and raw_tb:
+        clean_tb = []
+        for row in raw_tb:
+            if not isinstance(row, dict):
+                continue
+            r_name = str(row.get("name", "")).strip()
+            r_amt = parse_float_or_none(row.get("amount"))
+            if r_name and r_amt is not None:
+                clean_tb.append({"name": r_name, "amount": round(r_amt, 2)})
+        if clean_tb:
+            gemini_totals["detected_tax_breakdown"] = clean_tb
+
+    return {
+        "items": enrich_items_with_category(normalized_items),
+        "needs_review": needs_review,
+        "totals": gemini_totals,
+    }
 
 
 def run_paddle_pipeline(image: np.ndarray) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
-    result = ocr.ocr(image, cls=True)
+    result = get_ocr().ocr(image, cls=True)
     if not result or not result[0]:
         return [], [{"line": "", "reason": "blank_or_unreadable"}], []
 
@@ -1176,6 +1351,85 @@ def _urlsafe_b64decode_nopad(raw: str) -> bytes:
     return base64.urlsafe_b64decode(raw + ("=" * pad_len))
 
 
+_RECEIPT_DATA_URL_RE = re.compile(r"^data:(image/(?:jpeg|png|jpg|webp));base64,(.+)$", re.IGNORECASE)
+_RECEIPT_EXT_BY_MIME = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+
+
+def persist_receipt_image(lobby_id: str, data_url: Optional[str]) -> Optional[str]:
+    """Decode a base64 data URL and save bytes to disk under RECEIPTS_DIR.
+
+    Returns the relative file name (e.g. ``ab12cd34.jpg``) or None if the
+    payload is missing/invalid. We don't trust the client; we cap size and
+    accept only common image MIME types.
+    """
+    if not data_url:
+        return None
+    match = _RECEIPT_DATA_URL_RE.match(data_url.strip())
+    if not match:
+        return None
+    mime = match.group(1).lower()
+    ext = _RECEIPT_EXT_BY_MIME.get(mime, "jpg")
+    try:
+        raw = base64.b64decode(match.group(2), validate=False)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw:
+        return None
+    if len(raw) > MAX_RECEIPT_BYTES:
+        raise HTTPException(status_code=413, detail="Receipt image too large")
+    file_name = f"{lobby_id}.{ext}"
+    file_path = os.path.join(RECEIPTS_DIR, file_name)
+    try:
+        with open(file_path, "wb") as f:
+            f.write(raw)
+    except OSError:
+        return None
+    return file_name
+
+
+def remove_receipt_image(file_name: Optional[str]) -> None:
+    if not file_name:
+        return
+    file_path = os.path.join(RECEIPTS_DIR, os.path.basename(file_name))
+    try:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+    except OSError:
+        pass
+
+
+def _encode_receipt_data_url(file_name: str) -> Optional[str]:
+    """Read a stored receipt and return a data URL, or None if unavailable.
+
+    Used to keep the existing <img> consumers working without putting the
+    image bytes back into SQLite.
+    """
+    safe_name = os.path.basename(file_name)
+    file_path = os.path.join(RECEIPTS_DIR, safe_name)
+    if not os.path.exists(file_path):
+        return None
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else "jpg"
+    mime = {
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "png": "image/png",
+        "webp": "image/webp",
+    }.get(ext, "image/jpeg")
+    try:
+        with open(file_path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
 def hash_passcode(passcode: str) -> str:
     normalized = (passcode or "").strip()
     if not normalized:
@@ -1238,6 +1492,73 @@ def validate_lobby_passcode(lobby_id: str, lobby_passcode: str) -> None:
         with get_db_conn() as conn:
             conn.execute("UPDATE lobbies SET passcode = ? WHERE id = ?", (hash_passcode(lobby_passcode), lobby_id))
             conn.commit()
+
+
+def extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1].strip() or None
+
+
+def hash_session_token(token: str) -> str:
+    """Constant-length sha256 hex digest of the bearer token.
+
+    We never store the token itself, only its digest. Tokens are 32 url-safe
+    bytes from secrets.token_urlsafe so brute force is infeasible.
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_session_token(lobby_id: str, user_id: str) -> str:
+    token = secrets.token_urlsafe(32)
+    token_hash = hash_session_token(token)
+    created_at = datetime.now(timezone.utc).isoformat()
+    with get_db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions (lobby_id, user_id, token_hash, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(lobby_id, user_id) DO UPDATE SET
+                token_hash=excluded.token_hash,
+                created_at=excluded.created_at
+            """,
+            (lobby_id, user_id, token_hash, created_at),
+        )
+        conn.commit()
+    return token
+
+
+def resolve_session(lobby_id: str, token: Optional[str]) -> Optional[str]:
+    """Return the user_id bound to this token in this lobby, or None."""
+    if not token:
+        return None
+    token_hash = hash_session_token(token.strip())
+    with get_db_conn() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM sessions WHERE lobby_id = ? AND token_hash = ?",
+            (lobby_id, token_hash),
+        ).fetchone()
+    return row["user_id"] if row else None
+
+
+def require_session_user(
+    lobby_id: str,
+    token: Optional[str],
+    expected_user_id: Optional[str] = None,
+) -> str:
+    """Validate the bearer token belongs to lobby. Optionally check user match.
+
+    Returns the user_id resolved from the token.
+    """
+    user_id = resolve_session(lobby_id, token)
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Missing or invalid session token")
+    if expected_user_id and expected_user_id.strip() != user_id:
+        raise HTTPException(status_code=403, detail="Session token does not match user_id")
+    return user_id
 
 
 def validate_host_actor(lobby_id: str, actor_user_id: Optional[str]) -> None:
@@ -1447,12 +1768,12 @@ async def create_lobby(req: CreateLobbyRequest):
     passcode = hash_passcode(req.lobby_passcode)
     items = normalize_lobby_items(req.items)
     created_at = datetime.now(timezone.utc).isoformat()
-    receipt_image = req.receipt_image if req.receipt_image else None
+    receipt_file = persist_receipt_image(lobby_id, req.receipt_image)
     receipt_totals = sanitize_receipt_totals(req.receipt_totals)
     with get_db_conn() as conn:
         conn.execute(
             "INSERT INTO lobbies (id, name, passcode, created_at, receipt_image, receipt_totals_json) VALUES (?, ?, ?, ?, ?, ?)",
-            (lobby_id, lobby_name, passcode, created_at, receipt_image, json.dumps(receipt_totals)),
+            (lobby_id, lobby_name, passcode, created_at, receipt_file, json.dumps(receipt_totals)),
         )
         for item in items:
             conn.execute(
@@ -1481,7 +1802,7 @@ async def create_lobby(req: CreateLobbyRequest):
         "lobby_id": lobby_id,
         "lobby_name": lobby_name,
         "items": items,
-        "receipt_image": receipt_image,
+        "receipt_image_url": f"/lobby/{lobby_id}/receipt" if receipt_file else None,
         "receipt_totals": receipt_totals,
     }
 
@@ -1505,13 +1826,25 @@ async def join_lobby(lobby_id: str, req: JoinLobbyRequest):
                 (user_id, lobby_id),
             )
         conn.commit()
-    return {"lobby_id": lobby_id, "user_id": user_id, "user_name": req.user_name.strip()}
+    session_token = issue_session_token(lobby_id, user_id)
+    return {
+        "lobby_id": lobby_id,
+        "user_id": user_id,
+        "user_name": req.user_name.strip(),
+        "session_token": session_token,
+    }
 
 
 @app.post("/lobby/{lobby_id}/claim")
-async def claim_item(lobby_id: str, req: ClaimItemRequest):
+async def claim_item(
+    lobby_id: str,
+    req: ClaimItemRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     async with lobby_locks[lobby_id]:
         validate_lobby_passcode(lobby_id, req.lobby_passcode)
+        token = extract_bearer_token(authorization)
+        require_session_user(lobby_id, token, expected_user_id=req.user_id)
         participants = fetch_participants(lobby_id)
         if req.user_id not in participants:
             raise HTTPException(status_code=400, detail="User not in lobby")
@@ -1557,7 +1890,10 @@ async def claim_item(lobby_id: str, req: ClaimItemRequest):
 
 
 @app.post("/claim-item")
-async def claim_item_direct(req: ClaimItemDirectRequest):
+async def claim_item_direct(
+    req: ClaimItemDirectRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     return await claim_item(
         req.lobby_id,
         ClaimItemRequest(
@@ -1566,12 +1902,19 @@ async def claim_item_direct(req: ClaimItemDirectRequest):
             quantity=req.quantity,
             lobby_passcode=req.lobby_passcode,
         ),
+        authorization=authorization,
     )
 
 
 @app.post("/lobby/{lobby_id}/item-category")
-async def update_item_category(lobby_id: str, req: ItemCategoryUpdateRequest):
+async def update_item_category(
+    lobby_id: str,
+    req: ItemCategoryUpdateRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     validate_lobby_passcode(lobby_id, req.lobby_passcode)
+    token = extract_bearer_token(authorization)
+    require_session_user(lobby_id, token, expected_user_id=req.actor_user_id)
     validate_host_actor(lobby_id, req.actor_user_id)
     items = fetch_lobby_items(lobby_id)
     item = next((i for i in items if i["id"] == req.item_id), None)
@@ -1627,8 +1970,14 @@ async def update_item_category(lobby_id: str, req: ItemCategoryUpdateRequest):
 
 
 @app.post("/lobby/{lobby_id}/item-update")
-async def update_lobby_item(lobby_id: str, req: LobbyItemUpdateRequest):
+async def update_lobby_item(
+    lobby_id: str,
+    req: LobbyItemUpdateRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     validate_lobby_passcode(lobby_id, req.lobby_passcode)
+    token = extract_bearer_token(authorization)
+    require_session_user(lobby_id, token, expected_user_id=req.actor_user_id)
     validate_host_actor(lobby_id, req.actor_user_id)
     items = fetch_lobby_items(lobby_id)
     item = next((i for i in items if i["id"] == req.item_id), None)
@@ -1720,8 +2069,14 @@ async def update_lobby_item(lobby_id: str, req: LobbyItemUpdateRequest):
 
 
 @app.post("/lobby/{lobby_id}/claim-reset")
-async def reset_claim(lobby_id: str, req: ClaimResetRequest):
+async def reset_claim(
+    lobby_id: str,
+    req: ClaimResetRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     validate_lobby_passcode(lobby_id, req.lobby_passcode)
+    token = extract_bearer_token(authorization)
+    require_session_user(lobby_id, token, expected_user_id=req.actor_user_id)
     validate_host_actor(lobby_id, req.actor_user_id)
     items = fetch_lobby_items(lobby_id)
     item = next((i for i in items if i["id"] == req.item_id), None)
@@ -1745,9 +2100,15 @@ async def reset_claim(lobby_id: str, req: ClaimResetRequest):
 
 
 @app.post("/lobby/{lobby_id}/item-add")
-async def add_lobby_item(lobby_id: str, req: AddLobbyItemRequest):
+async def add_lobby_item(
+    lobby_id: str,
+    req: AddLobbyItemRequest,
+    authorization: Optional[str] = Header(default=None),
+):
     async with lobby_locks[lobby_id]:
         validate_lobby_passcode(lobby_id, req.lobby_passcode)
+        token = extract_bearer_token(authorization)
+        require_session_user(lobby_id, token, expected_user_id=req.actor_user_id)
         validate_participant_actor(lobby_id, req.actor_user_id)
 
         name = req.name.strip()
@@ -1874,17 +2235,47 @@ async def lobby_state(lobby_id: str, x_lobby_passcode: str = Header(..., alias="
     lobby = fetch_lobby(lobby_id)
     if not lobby:
         raise HTTPException(status_code=404, detail="Lobby not found")
+    receipt_file = lobby["receipt_image"]
+    receipt_url = f"/lobby/{lobby_id}/receipt" if receipt_file else None
+    receipt_data_url = None
+    if receipt_file:
+        receipt_data_url = _encode_receipt_data_url(receipt_file)
     return {
         "lobby_id": lobby["id"],
         "lobby_name": lobby["name"],
         "host_user_id": lobby["host_user_id"],
-        "receipt_image": lobby["receipt_image"],
+        "receipt_image_url": receipt_url,
+        "receipt_image": receipt_data_url,  # legacy field for existing <img> consumers
         "receipt_totals": read_lobby_receipt_totals(lobby),
         "items": fetch_lobby_items(lobby_id),
         "participants": fetch_participants(lobby_id),
         "claims": fetch_claims(lobby_id),
         "summary": compute_lobby_summary(lobby_id),
     }
+
+
+@app.get("/lobby/{lobby_id}/receipt")
+async def get_lobby_receipt(
+    lobby_id: str,
+    x_lobby_passcode: str = Header(..., alias="X-Lobby-Passcode"),
+):
+    validate_lobby_passcode(lobby_id, x_lobby_passcode)
+    lobby = fetch_lobby(lobby_id)
+    if not lobby:
+        raise HTTPException(status_code=404, detail="Lobby not found")
+    file_name = lobby["receipt_image"]
+    if not file_name:
+        raise HTTPException(status_code=404, detail="No receipt stored for this lobby")
+    safe_name = os.path.basename(file_name)
+    file_path = os.path.join(RECEIPTS_DIR, safe_name)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Receipt file missing on server")
+    media_type = "image/jpeg"
+    if safe_name.lower().endswith(".png"):
+        media_type = "image/png"
+    elif safe_name.lower().endswith(".webp"):
+        media_type = "image/webp"
+    return FileResponse(file_path, media_type=media_type)
 
 
 @app.get("/lobby/{lobby_id}/items")
@@ -1898,32 +2289,87 @@ async def close_lobby(
     lobby_id: str,
     actor_user_id: str = Query(...),
     x_lobby_passcode: str = Header(..., alias="X-Lobby-Passcode"),
+    authorization: Optional[str] = Header(default=None),
 ):
     async with lobby_locks[lobby_id]:
         validate_lobby_passcode(lobby_id, x_lobby_passcode)
+        token = extract_bearer_token(authorization)
+        require_session_user(lobby_id, token, expected_user_id=actor_user_id)
         validate_host_actor(lobby_id, actor_user_id)
+        lobby_row = fetch_lobby(lobby_id)
+        receipt_file = lobby_row["receipt_image"] if lobby_row else None
         with get_db_conn() as conn:
             conn.execute("DELETE FROM claims WHERE lobby_id = ?", (lobby_id,))
             conn.execute("DELETE FROM participants WHERE lobby_id = ?", (lobby_id,))
             conn.execute("DELETE FROM lobby_items WHERE lobby_id = ?", (lobby_id,))
+            conn.execute("DELETE FROM sessions WHERE lobby_id = ?", (lobby_id,))
             conn.execute("DELETE FROM lobbies WHERE id = ?", (lobby_id,))
             conn.commit()
-        if lobby_id in LOBBIES:
-            LOBBIES.pop(lobby_id, None)
+        remove_receipt_image(receipt_file)
         if lobby_id in lobby_locks:
             lobby_locks.pop(lobby_id, None)
     return {"ok": True, "message": "Lobby closed successfully", "lobby_id": lobby_id}
 
 
+def _purge_expired_lobbies() -> int:
+    """Delete lobbies older than LOBBY_TTL_SECONDS and clean up their files/locks.
+
+    Returns the number of lobbies deleted. Foreign-key cascade deletes child
+    rows in claims/participants/lobby_items/sessions (for new tables); for
+    legacy installs we still delete child rows explicitly.
+    """
+    if LOBBY_TTL_SECONDS <= 0:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=LOBBY_TTL_SECONDS)).isoformat()
+    expired_ids: List[str] = []
+    expired_files: List[Optional[str]] = []
+    with get_db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, receipt_image FROM lobbies WHERE created_at < ?",
+            (cutoff,),
+        ).fetchall()
+        for row in rows:
+            expired_ids.append(row["id"])
+            expired_files.append(row["receipt_image"])
+        for lobby_id in expired_ids:
+            conn.execute("DELETE FROM claims WHERE lobby_id = ?", (lobby_id,))
+            conn.execute("DELETE FROM participants WHERE lobby_id = ?", (lobby_id,))
+            conn.execute("DELETE FROM lobby_items WHERE lobby_id = ?", (lobby_id,))
+            conn.execute("DELETE FROM sessions WHERE lobby_id = ?", (lobby_id,))
+            conn.execute("DELETE FROM lobbies WHERE id = ?", (lobby_id,))
+        conn.commit()
+    for file_name in expired_files:
+        remove_receipt_image(file_name)
+    for lobby_id in expired_ids:
+        lobby_locks.pop(lobby_id, None)
+    return len(expired_ids)
+
+
+async def _lobby_cleanup_loop() -> None:  # noqa: F811 - intentional redefinition
+    while True:
+        try:
+            _purge_expired_lobbies()
+        except Exception as ex:  # noqa: BLE001 - background loop must not crash
+            print(f"[lobby_cleanup] error: {ex}")
+        await asyncio.sleep(max(60, LOBBY_CLEANUP_INTERVAL_SECONDS))
+
+
+
 @app.post("/scan-bill")
 async def scan_bill(
+    request: Request,
     file: UploadFile = File(...),
     include_debug: bool = Query(False),
     use_hybrid: bool = Query(True),
     force_fallback: bool = Query(False),
 ):
+    enforce_scan_rate_limit(request)
     try:
         image_data = await file.read()
+        if not image_data:
+            raise HTTPException(status_code=400, detail="Empty upload")
+        if len(image_data) > MAX_SCAN_BYTES:
+            raise HTTPException(status_code=413, detail="Image too large")
         nparr = np.frombuffer(image_data, np.uint8)
         image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if image is None:
@@ -1935,12 +2381,31 @@ async def scan_bill(
         fallback_error = None
         merged_from_gemini = 0
 
-        should_try_fallback = use_hybrid and (
-            force_fallback
-            or len(items) < 2
-            or quality_score < 0.52
-            or len(needs_review) > max(3, len(items))
+        detected = detect_bill_totals(raw_lines)
+        detected_subtotal = detected.get("detected_subtotal")
+        detected_grand_total = detected.get("detected_grand_total")
+        paddle_subtotal = round(sum(float(i.get("cost", 0)) for i in items), 2)
+        subtotal_mismatch = (
+            detected_subtotal is not None
+            and abs(paddle_subtotal - detected_subtotal) > max(2.0, 0.02 * max(1.0, detected_subtotal))
         )
+
+        gemini_available = bool(GEMINI_API_KEY)
+        should_try_fallback = (
+            use_hybrid
+            and gemini_available
+            and (
+                force_fallback
+                or len(items) < 2
+                or quality_score < 0.85
+                or len(needs_review) > 0
+                or subtotal_mismatch
+                or detected_subtotal is None
+                or detected_grand_total is None
+            )
+        )
+        if use_hybrid and not gemini_available:
+            fallback_error = "GEMINI_API_KEY not configured; hybrid disabled"
         if should_try_fallback:
             fallback_attempted = True
             try:
@@ -1948,8 +2413,20 @@ async def scan_bill(
                 if gemini and gemini.get("items"):
                     gemini_items = gemini["items"]
                     gemini_needs_review = gemini.get("needs_review", [])
+                    gemini_totals = gemini.get("totals") or {}
+                    if gemini_totals:
+                        for k, v in gemini_totals.items():
+                            if v is not None:
+                                detected[k] = v
+                        detected_subtotal = detected.get("detected_subtotal")
+                        detected_grand_total = detected.get("detected_grand_total")
                     gemini_score = compute_quality_score(gemini_items, gemini_needs_review)
-                    if gemini_score >= quality_score:
+                    gemini_subtotal = round(sum(float(i.get("cost", 0)) for i in gemini_items), 2)
+                    gemini_closer_to_subtotal = (
+                        detected_subtotal is not None
+                        and abs(gemini_subtotal - detected_subtotal) < abs(paddle_subtotal - detected_subtotal)
+                    )
+                    if gemini_closer_to_subtotal or gemini_score >= quality_score or len(gemini_items) > len(items):
                         items = gemini_items
                         needs_review = gemini_needs_review
                         quality_score = gemini_score
@@ -1965,9 +2442,6 @@ async def scan_bill(
                 fallback_error = str(ex)
 
         computed_subtotal = round(sum(float(i.get("cost", 0)) for i in items), 2)
-        detected = detect_bill_totals(raw_lines)
-        detected_subtotal = detected.get("detected_subtotal")
-        detected_grand_total = detected.get("detected_grand_total")
         if detected_subtotal is not None:
             if abs(computed_subtotal - detected_subtotal) > max(2.0, 0.02 * max(1.0, detected_subtotal)):
                 needs_review.append(
@@ -2007,5 +2481,7 @@ async def scan_bill(
         if include_debug:
             response["debug"] = {"line_count": len(raw_lines), "lines": raw_lines}
         return response
+    except HTTPException:
+        raise
     except Exception as e:
         return {"items": [], "needs_review": [], "error": str(e)}
