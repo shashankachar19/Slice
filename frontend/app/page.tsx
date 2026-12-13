@@ -1929,7 +1929,7 @@ export default function Page() {
           animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
           transition={{ duration: 0.35, ease: "easeOut" }}
         >
-          <div className="glass relative overflow-hidden p-3">
+          <div className="glass relative min-w-0 overflow-hidden p-3">
             {billImage && billImageSource === "upload" ? (
               <div
                 className="flex h-[56vh] cursor-zoom-in flex-col rounded-2xl border border-amber-300/60 bg-slate-950/85 p-2 md:h-[72vh]"
@@ -1976,7 +1976,7 @@ export default function Page() {
               </div>
             )}
           </div>
-          <div className="glass flex flex-col gap-3 p-4">
+          <div className="glass flex min-w-0 flex-col gap-3 p-4">
             <h2 className="text-lg font-semibold text-white">Scanner Control</h2>
             <input className="field-input" placeholder="Lobby name" value={lobbyName} onChange={(e) => setLobbyName(e.target.value)} />
             <input className="field-input" placeholder="Your name" value={userName} onChange={(e) => setUserName(e.target.value)} />
@@ -1998,7 +1998,7 @@ export default function Page() {
               <MagneticButton
                 type="button"
                 onClick={toggleCameraFacing}
-                className="btn-secondary min-h-[44px] px-6 active:scale-95"
+                className="btn-secondary min-h-[44px] px-3 text-xs active:scale-95 sm:px-6 sm:text-sm"
                 disabled={busy}
               >
                 Switch Camera
@@ -2006,7 +2006,7 @@ export default function Page() {
               <MagneticButton
                 type="button"
                 onClick={loadCameraDevices}
-                className="btn-secondary min-h-[44px] px-6 active:scale-95"
+                className="btn-secondary min-h-[44px] px-3 text-xs active:scale-95 sm:px-6 sm:text-sm"
                 disabled={busy}
               >
                 Reload Devices
@@ -2036,28 +2036,28 @@ export default function Page() {
                 <p className="mb-2 font-semibold text-amber-200">Totals Review Required</p>
                 <p>Quality: {scanReview.qualityScore.toFixed(2)} | Flags: {scanReview.needsReviewCount}</p>
                 <div className="mt-2 grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
+                  <label className="min-w-0 space-y-1">
                     <span className="block px-1 text-[10px] uppercase tracking-[0.12em] text-amber-200/80">Subtotal</span>
                     <input className="field-input" placeholder="Subtotal" value={reviewDraft.subtotal} onChange={(e) => setReviewDraft((d) => ({ ...d, subtotal: e.target.value }))} />
                   </label>
-                  <label className="space-y-1">
+                  <label className="min-w-0 space-y-1">
                     <span className="block px-1 text-[10px] uppercase tracking-[0.12em] text-amber-200/80">Tax Total</span>
                     <input className="field-input" placeholder="Tax Total" value={reviewDraft.tax} onChange={(e) => setReviewDraft((d) => ({ ...d, tax: e.target.value }))} />
                   </label>
-                  <label className="space-y-1">
+                  <label className="min-w-0 space-y-1">
                     <span className="block px-1 text-[10px] uppercase tracking-[0.12em] text-amber-200/80">Service Charge</span>
                     <input className="field-input" placeholder="Service" value={reviewDraft.serviceCharge} onChange={(e) => setReviewDraft((d) => ({ ...d, serviceCharge: e.target.value }))} />
                   </label>
-                  <label className="space-y-1">
+                  <label className="min-w-0 space-y-1">
                     <span className="block px-1 text-[10px] uppercase tracking-[0.12em] text-amber-200/80">Round Off</span>
                     <input className="field-input" placeholder="Round Off" value={reviewDraft.roundOff} onChange={(e) => setReviewDraft((d) => ({ ...d, roundOff: e.target.value }))} />
                   </label>
-                  <label className="col-span-2 space-y-1">
+                  <label className="col-span-2 min-w-0 space-y-1">
                     <span className="block px-1 text-[10px] uppercase tracking-[0.12em] text-amber-200/80">Grand Total</span>
-                    <input className="field-input col-span-2" placeholder="Grand Total" value={reviewDraft.grandTotal} onChange={(e) => setReviewDraft((d) => ({ ...d, grandTotal: e.target.value }))} />
+                    <input className="field-input" placeholder="Grand Total" value={reviewDraft.grandTotal} onChange={(e) => setReviewDraft((d) => ({ ...d, grandTotal: e.target.value }))} />
                   </label>
                 </div>
-                <div className="mt-2 flex gap-2">
+                <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <MagneticButton type="button" className="btn-primary w-full" onClick={confirmTotalsAndCreateLobby} disabled={busy}>
                     Confirm & Create Lobby
                   </MagneticButton>
