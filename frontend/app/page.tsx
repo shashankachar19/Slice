@@ -87,6 +87,7 @@ type LobbyState = {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
 const SCAN_USE_HYBRID = (process.env.NEXT_PUBLIC_SCAN_USE_HYBRID || "false").toLowerCase() === "true";
+const HOST_UPI_ID = (process.env.NEXT_PUBLIC_HOST_UPI_ID || "").trim();
 const NON_MENU_ITEM_NAME_RE =
   /\b(total|tota|subtotal|sub total|total amount|grand total|gr\.?\s*total|gross total|net amount|amount due|payable|bill total|bill amount|bil amount|round off|service charge|service tax|discount|gst|cgst|sgst|vat|tax)\b/i;
 const DEFAULT_OTHER_OPTIONS = ["starter", "main_course", "bread", "rice", "dessert", "snack", "side"];
@@ -682,11 +683,13 @@ export default function Page() {
     () => Number(participantComputedTotals[userId || ""]?.finalPayable || 0),
     [participantComputedTotals, userId]
   );
-  const upiString = useMemo(
-    () =>
-      `upi://pay?pa=demo@upi&pn=SliceHost&am=${Number(myTotal).toFixed(2)}&cu=INR`,
-    [myTotal]
-  );
+  const upiString = useMemo(() => {
+    const amt = Number(myTotal).toFixed(2);
+    if (HOST_UPI_ID) {
+      return `upi://pay?pa=${encodeURIComponent(HOST_UPI_ID)}&pn=SliceHost&am=${amt}&cu=INR`;
+    }
+    return `slice-demo://settle?host=SliceDemoHost&am=${amt}&cu=INR`;
+  }, [myTotal]);
   const isHost = useMemo(() => appRole === "host" && Boolean(userId) && step === "lobby", [appRole, userId, step]);
   const hoveredItem = useMemo(() => visibleItems.find((it) => it.id === hoveredItemId) || null, [visibleItems, hoveredItemId]);
 
@@ -2601,7 +2604,11 @@ export default function Page() {
                     <div className="mx-auto mb-6 inline-flex items-center justify-center rounded-2xl bg-white p-4 shadow-[0_0_20px_rgba(245,158,11,0.3)]">
                       <QRCode value={upiString} size={200} style={{ width: 200, height: 200, display: "block" }} />
                     </div>
-                    <p className="text-xs text-slate-300">Scan this UPI QR and pay host: Rs {Number(myTotal).toFixed(2)}</p>
+                    <p className="text-xs text-slate-300">
+                      {HOST_UPI_ID
+                        ? `Scan this UPI QR and pay host: Rs ${Number(myTotal).toFixed(2)}`
+                        : `Demo Settlement QR · Rs ${Number(myTotal).toFixed(2)} (no live UPI linked)`}
+                    </p>
                     <button
                       type="button"
                       className="w-full rounded-xl border border-white/20 bg-white/5 py-3 font-semibold text-white transition hover:bg-white/10"

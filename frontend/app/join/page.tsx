@@ -37,6 +37,7 @@ type LobbyStateResponse = {
 };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
+const HOST_UPI_ID = (process.env.NEXT_PUBLIC_HOST_UPI_ID || "").trim();
 
 function mergeItemsById(prev: ScanItem[], incoming: ScanItem[]): ScanItem[] {
   const map = new Map<string, ScanItem>();
@@ -195,10 +196,13 @@ function JoinPageContent() {
     return Number(summary.users?.[userId]?.total || 0);
   }, [summary, userId]);
 
-  const upiString = useMemo(
-    () => `upi://pay?pa=demo@upi&pn=SliceHost&am=${Number(myTotal).toFixed(2)}&cu=INR`,
-    [myTotal]
-  );
+  const upiString = useMemo(() => {
+    const amt = Number(myTotal).toFixed(2);
+    if (HOST_UPI_ID) {
+      return `upi://pay?pa=${encodeURIComponent(HOST_UPI_ID)}&pn=SliceHost&am=${amt}&cu=INR`;
+    }
+    return `slice-demo://settle?host=SliceDemoHost&am=${amt}&cu=INR`;
+  }, [myTotal]);
 
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
@@ -889,13 +893,19 @@ function JoinPageContent() {
                     <div className="mx-auto inline-flex items-center justify-center rounded-2xl bg-white p-4 shadow-[0_0_20px_rgba(245,158,11,0.3)]">
                       <QRCode value={upiString} size={200} style={{ width: 200, height: 200, display: "block" }} />
                     </div>
-                    <p className="text-xs text-slate-300">Scan this UPI QR and pay host: Rs {myTotal.toFixed(2)}</p>
-                    <a
-                      href={upiString}
-                      className="block w-full rounded-xl bg-[#f59e0b] py-3 text-sm font-bold text-black transition hover:shadow-[0_0_20px_rgba(245,158,11,0.4)]"
-                    >
-                      Open UPI App (Rs {myTotal.toFixed(2)})
-                    </a>
+                    <p className="text-xs text-slate-300">
+                      {HOST_UPI_ID
+                        ? `Scan this UPI QR and pay host: Rs ${myTotal.toFixed(2)}`
+                        : `Demo Settlement QR · Rs ${myTotal.toFixed(2)} (no live UPI linked)`}
+                    </p>
+                    {HOST_UPI_ID && (
+                      <a
+                        href={upiString}
+                        className="block w-full rounded-xl bg-[#f59e0b] py-3 text-sm font-bold text-black transition hover:shadow-[0_0_20px_rgba(245,158,11,0.4)]"
+                      >
+                        Open UPI App (Rs {myTotal.toFixed(2)})
+                      </a>
+                    )}
                     <button
                       type="button"
                       className="w-full rounded-xl border border-white/20 bg-white/5 py-3 font-semibold text-white transition hover:bg-white/10"
