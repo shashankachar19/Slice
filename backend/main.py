@@ -310,8 +310,12 @@ LOBBY_TTL_SECONDS = int(os.getenv("LOBBY_TTL_SECONDS", str(24 * 60 * 60)))
 LOBBY_CLEANUP_INTERVAL_SECONDS = int(os.getenv("LOBBY_CLEANUP_INTERVAL_SECONDS", str(15 * 60)))
 
 SCAN_RATE_LIMIT_PER_MIN = int(os.getenv("SCAN_RATE_LIMIT_PER_MIN", "10"))
+JOIN_RATE_LIMIT_PER_MIN = int(os.getenv("JOIN_RATE_LIMIT_PER_MIN", "60"))
+MAX_LOBBY_PARTICIPANTS = int(os.getenv("MAX_LOBBY_PARTICIPANTS", "30"))
 _scan_request_log: Dict[str, Deque[float]] = defaultdict(deque)
+_join_request_log: Dict[str, Deque[float]] = defaultdict(deque)
 _scan_rate_lock = threading.Lock()
+_join_rate_lock = threading.Lock()
 
 
 def _client_ip(request: Optional[Request]) -> str:
@@ -324,24 +328,50 @@ def _client_ip(request: Optional[Request]) -> str:
     return client.host if client else "anonymous"
 
 
-def enforce_scan_rate_limit(request: Optional[Request]) -> None:
-    if SCAN_RATE_LIMIT_PER_MIN <= 0:
+def _enforce_rate_limit(
+    request: Optional[Request],
+    limit_per_min: int,
+    request_log: Dict[str, Deque[float]],
+    lock: threading.Lock,
+    detail: str,
+) -> None:
+    if limit_per_min <= 0:
         return
     ip = _client_ip(request)
     now = time.monotonic()
     window_start = now - 60.0
-    with _scan_rate_lock:
-        bucket = _scan_request_log[ip]
+    with lock:
+        bucket = request_log[ip]
         while bucket and bucket[0] < window_start:
             bucket.popleft()
-        if len(bucket) >= SCAN_RATE_LIMIT_PER_MIN:
+        if len(bucket) >= limit_per_min:
             retry_after = max(1, int(60 - (now - bucket[0])))
             raise HTTPException(
                 status_code=429,
-                detail="Too many scan requests, slow down",
+                detail=detail,
                 headers={"Retry-After": str(retry_after)},
             )
         bucket.append(now)
+
+
+def enforce_scan_rate_limit(request: Optional[Request]) -> None:
+    _enforce_rate_limit(
+        request,
+        SCAN_RATE_LIMIT_PER_MIN,
+        _scan_request_log,
+        _scan_rate_lock,
+        "Too many scan requests, slow down",
+    )
+
+
+def enforce_join_rate_limit(request: Optional[Request]) -> None:
+    _enforce_rate_limit(
+        request,
+        JOIN_RATE_LIMIT_PER_MIN,
+        _join_request_log,
+        _join_rate_lock,
+        "Too many join requests, slow down",
+    )
 
 
 def get_db_conn() -> sqlite3.Connection:
@@ -1808,29 +1838,49 @@ async def create_lobby(req: CreateLobbyRequest):
 
 
 @app.post("/lobby/{lobby_id}/join")
-async def join_lobby(lobby_id: str, req: JoinLobbyRequest):
-    validate_lobby_passcode(lobby_id, req.lobby_passcode)
-    user_id = str(uuid.uuid4())[:8]
-    with get_db_conn() as conn:
-        conn.execute(
-            "INSERT INTO participants (lobby_id, user_id, user_name) VALUES (?, ?, ?)",
-            (lobby_id, user_id, req.user_name.strip()),
-        )
-        host_row = conn.execute(
-            "SELECT host_user_id FROM lobbies WHERE id = ?",
-            (lobby_id,),
-        ).fetchone()
-        if host_row and not (host_row["host_user_id"] or "").strip():
-            conn.execute(
-                "UPDATE lobbies SET host_user_id = ? WHERE id = ?",
-                (user_id, lobby_id),
-            )
-        conn.commit()
+async def join_lobby(lobby_id: str, req: JoinLobbyRequest, request: Request):
+    enforce_join_rate_limit(request)
+    clean_name = re.sub(r"\s+", " ", req.user_name.strip())
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="User name is required")
+    async with lobby_locks[lobby_id]:
+        validate_lobby_passcode(lobby_id, req.lobby_passcode)
+        with get_db_conn() as conn:
+            existing = conn.execute(
+                "SELECT user_id, user_name FROM participants WHERE lobby_id = ? AND LOWER(TRIM(user_name)) = LOWER(?)",
+                (lobby_id, clean_name),
+            ).fetchone()
+            if existing:
+                user_id = existing["user_id"]
+                resolved_name = existing["user_name"]
+            else:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM participants WHERE lobby_id = ?",
+                    (lobby_id,),
+                ).fetchone()
+                if cnt_row and int(cnt_row["cnt"]) >= MAX_LOBBY_PARTICIPANTS:
+                    raise HTTPException(status_code=429, detail="Lobby participant limit reached")
+                user_id = str(uuid.uuid4())[:8]
+                resolved_name = clean_name
+                conn.execute(
+                    "INSERT INTO participants (lobby_id, user_id, user_name) VALUES (?, ?, ?)",
+                    (lobby_id, user_id, resolved_name),
+                )
+            host_row = conn.execute(
+                "SELECT host_user_id FROM lobbies WHERE id = ?",
+                (lobby_id,),
+            ).fetchone()
+            if host_row and not (host_row["host_user_id"] or "").strip():
+                conn.execute(
+                    "UPDATE lobbies SET host_user_id = ? WHERE id = ?",
+                    (user_id, lobby_id),
+                )
+            conn.commit()
     session_token = issue_session_token(lobby_id, user_id)
     return {
         "lobby_id": lobby_id,
         "user_id": user_id,
-        "user_name": req.user_name.strip(),
+        "user_name": resolved_name,
         "session_token": session_token,
     }
 

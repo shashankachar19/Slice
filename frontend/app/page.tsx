@@ -257,7 +257,7 @@ function FloatingBlobs({
   const driftCX = useTransform(parallaxX, [-24, 24], [-12, 12]);
   const driftCY = useTransform(parallaxY, [-24, 24], [9, -9]);
   return (
-    <div className="blob-bg" aria-hidden>
+    <div className="blob-bg hidden md:block" aria-hidden>
       <motion.div
         className="absolute -left-24 top-8 h-80 w-80 animate-pulse rounded-full bg-amber-400/20 blur-3xl"
         style={{ x: driftAX, y: driftAY }}
@@ -291,23 +291,13 @@ function MagneticCard({ children, className = "" }: { children: ReactNode; class
   return (
     <motion.div
       className={className}
-      style={{ rotateX: rx, rotateY: ry, x: tx, y: ty, transformStyle: "preserve-3d" }}
+      style={{ rotateX: rx, rotateY: ry, x: tx, y: ty }}
       onMouseMove={(e) => {
         const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
         mx.set((e.clientX - (r.left + r.width / 2)) * 0.12);
         my.set((e.clientY - (r.top + r.height / 2)) * 0.12);
       }}
       onMouseLeave={() => {
-        mx.set(0);
-        my.set(0);
-      }}
-      onPointerMove={(e) => {
-        if (e.pointerType !== "touch") return;
-        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-        mx.set((e.clientX - (r.left + r.width / 2)) * 0.08);
-        my.set((e.clientY - (r.top + r.height / 2)) * 0.08);
-      }}
-      onPointerUp={() => {
         mx.set(0);
         my.set(0);
       }}
@@ -446,20 +436,13 @@ function LiquidWaveCircle({ percent }: { percent: number }) {
           transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut" }}
         />
       </svg>
-      <motion.div
+      <div
         className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center"
-        animate={{
-          textShadow: [
-            `0 0 ${Math.max(2, pulseStrength - 2)}px rgba(245,158,11,0.25)`,
-            `0 0 ${pulseStrength}px rgba(245,158,11,0.52)`,
-            `0 0 ${Math.max(2, pulseStrength - 2)}px rgba(245,158,11,0.25)`,
-          ],
-        }}
-        transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}
+        style={{ textShadow: `0 0 ${Math.round(pulseStrength)}px rgba(245,158,11,0.45)` }}
       >
         <span className="text-xs text-stone-300">Claimed</span>
         <span className="font-price text-2xl font-bold text-amber-200">{safe.toFixed(0)}%</span>
-      </motion.div>
+      </div>
     </div>
   );
 }
@@ -470,7 +453,7 @@ export default function Page() {
   const uploadRef = useRef<HTMLInputElement>(null);
   const [step, setStep] = useState<"landing" | "scanner" | "lobby">("landing");
   const [appRole, setAppRole] = useState<"host" | "participant">("host");
-  const [lobbyName, setLobbyName] = useState("Demo Dinner");
+  const [lobbyName, setLobbyName] = useState("Dinner");
   const [passcode, setPasscode] = useState("1234");
   const [userName, setUserName] = useState("Shashank");
   const [lobbyId, setLobbyId] = useState("");
@@ -803,10 +786,11 @@ export default function Page() {
   function openHostScanner() {
     setAppRole("host");
     setStep("scanner");
-    setStatus("Host mode: upload a receipt to create lobby");
+    setStatus("Upload or capture a receipt");
   }
 
   async function manualJoinByCode() {
+    if (busy) return;
     const code = joinLobbyCode.trim();
     if (!code) {
       setStatus("Enter lobby code");
@@ -1208,7 +1192,7 @@ export default function Page() {
 
       await createLobbyFromScan(previewDataUrl, filteredItems, scanData.totals);
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : "Flow failed");
+      setStatus(err instanceof Error ? err.message : "Scan failed");
     } finally {
       setBusy(false);
     }
@@ -1800,7 +1784,7 @@ export default function Page() {
           </motion.div>
           <div>
             <h1 className="title-glow text-xl font-black tracking-tight text-white md:text-3xl">Slice Lobby</h1>
-            <p className="text-sm font-light text-slate-300">High-Gloss Fintech Bill Split</p>
+            <p className="text-sm font-light text-slate-300">Scan, Claim &amp; Split Receipts</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -2030,7 +2014,6 @@ export default function Page() {
               Upload Receipt
             </MagneticButton>
             {!!cameraError && <p className="text-xs text-amber-200">{cameraError}</p>}
-            <p className="text-xs text-slate-400">Uploaded image is resized to 1280px width before OCR.</p>
             {scanReview && (
               <div className="rounded-xl border border-amber-300/30 bg-amber-500/10 p-3 text-xs text-amber-100">
                 <p className="mb-2 font-semibold text-amber-200">Totals Review Required</p>
@@ -2102,7 +2085,7 @@ export default function Page() {
         >
           <aside className="hidden lg:block lg:sticky lg:top-4 lg:self-start lg:w-[22%]">
             <div className="glass aurora-border p-4 transition duration-300 hover:-translate-y-1 hover:shadow-[0_0_20px_rgba(245,158,11,0.3)]">
-              <h3 className="mb-2 text-sm font-semibold text-white">Receipt Focus</h3>
+              <h3 className="mb-2 text-sm font-semibold text-white">Receipt</h3>
               {billImage ? (
                 <>
                   <motion.div
@@ -2135,7 +2118,7 @@ export default function Page() {
             <div className="glass aurora-border p-4">
               <div className="mb-3 flex items-center justify-between">
                 <div>
-                  <h2 className="text-lg font-semibold text-white">Interactive Lobby</h2>
+                  <h2 className="text-lg font-semibold text-white">Bill Lobby</h2>
                   <p className="font-price text-xs text-slate-300">Lobby: {lobbyId}</p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2153,10 +2136,10 @@ export default function Page() {
                   </MagneticButton>
                 </div>
               </div>
-              <p className="mb-2 text-xs text-slate-400">Items visible: {visibleItems.length}</p>
+              <p className="mb-2 text-xs text-slate-400">Items: {visibleItems.length}</p>
               {recentManualItems.length > 0 && (
                 <div className="mb-3 rounded-xl border border-amber-300/30 bg-amber-500/10 p-2">
-                  <p className="mb-2 text-xs font-semibold text-amber-200">Recently Added (Manual)</p>
+                  <p className="mb-2 text-xs font-semibold text-amber-200">Recently Added</p>
                   <div className="flex flex-wrap gap-2">
                     {recentManualItems.map((it) => (
                       <MagneticButton
@@ -2169,7 +2152,7 @@ export default function Page() {
                           setLastAddedItemId(it.id);
                         }}
                       >
-                        {it.name} ({it.id})
+                        {it.name}
                       </MagneticButton>
                     ))}
                   </div>
@@ -2249,7 +2232,7 @@ export default function Page() {
               <div className="item-feed">
                 {visibleItems.length === 0 && (
                   <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-200">
-                    No items parsed yet. Tap <b>Live</b> to refresh.
+                    No items yet. Tap <b>Live</b> to refresh.
                   </div>
                 )}
                 <div className="grid gap-3 md:grid-cols-2">

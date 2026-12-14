@@ -133,6 +133,7 @@ function JoinPageContent() {
   const [userId, setUserId] = useState("");
   const [sessionToken, setSessionToken] = useState("");
   const [joined, setJoined] = useState(false);
+  const [joining, setJoining] = useState(false);
   const [items, setItems] = useState<ScanItem[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [status, setStatus] = useState("Join lobby to start claiming");
@@ -248,28 +249,37 @@ function JoinPageContent() {
   }
 
   async function joinLobby() {
+    if (joining) return;
     if (!lobbyId || !passcode || !userName.trim()) {
       setStatus("Enter lobby ID, passcode, and your name");
       return;
     }
-    const res = await fetch(`${API_BASE}/lobby/${lobbyId}/join`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user_name: userName.trim(), lobby_passcode: passcode }),
-    });
-    if (!res.ok) {
+    setJoining(true);
+    try {
+      const res = await fetch(`${API_BASE}/lobby/${lobbyId}/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_name: userName.trim(), lobby_passcode: passcode }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setStatus(err.detail || "Join failed");
+        return;
+      }
+      const data = await res.json();
+      setUserId(data.user_id);
+      setSessionToken(data.session_token || "");
+      setJoined(true);
+      setStatus(`Joined as ${data.user_name}`);
+      localStorage.setItem(`slice_join_user_${lobbyId}`, JSON.stringify(data));
+      await loadItems();
+      await refreshSummary();
+      await loadLobbyState();
+    } catch {
       setStatus("Join failed");
-      return;
+    } finally {
+      setJoining(false);
     }
-    const data = await res.json();
-    setUserId(data.user_id);
-    setSessionToken(data.session_token || "");
-    setJoined(true);
-    setStatus(`Joined as ${data.user_name}`);
-    localStorage.setItem(`slice_join_user_${lobbyId}`, JSON.stringify(data));
-    await loadItems();
-    await refreshSummary();
-    await loadLobbyState();
   }
 
   async function claimItem(item: ScanItem) {
@@ -440,7 +450,7 @@ function JoinPageContent() {
       <header className="glass mb-4 flex flex-col gap-3 p-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-xl font-semibold text-white md:text-2xl">Slice Lobby</h1>
-          <p className="text-sm text-slate-300">Participant view: join and claim your items</p>
+          <p className="text-sm text-slate-300">Join and claim your items</p>
         </div>
         <div className="status-pill max-w-full truncate">{status}</div>
       </header>
@@ -465,8 +475,8 @@ function JoinPageContent() {
             value={userName}
             onChange={(e) => setUserName(e.target.value)}
           />
-          <MagneticButton onClick={joinLobby} className="btn-primary w-full">
-            Join Lobby
+          <MagneticButton onClick={joinLobby} disabled={joining} className="btn-primary w-full">
+            {joining ? "Joining..." : "Join Lobby"}
           </MagneticButton>
         </section>
       ) : (

@@ -265,3 +265,30 @@ body {
   0% { background-position: 0% 50%; }
   100% { background-position: 200% 50%; }
 }
+
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  .noise-overlay,
+  .vignette-overlay {
+    display: none;
+  }
+
+  .glass,
+  .header-glass,
+  .glass-rainbow > .glass-rainbow-inner {
+    backdrop-filter: blur(8px);
+    background: rgba(18, 15, 14, 0.84);
+  }
+
+  .plate-card {
+    backdrop-filter: none;
+    background: rgba(20, 17, 16, 0.9);
+  }
+
+  .aurora-border::after,
+  .shimmer-border::before,
+  .live-dot::after,
+  .breathing-glow,
+  .fab-glow {
+    animation: none;
+  }
+}
