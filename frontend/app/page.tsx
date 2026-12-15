@@ -556,14 +556,20 @@ export default function Page() {
   const tableToastTimerRef = useRef<number | null>(null);
 
   const claimsByItem = useMemo(() => {
-    const map: Record<string, { total: number; mine: number; others: Array<{ id: string; name: string }> }> = {};
+    const map: Record<string, { total: number; mine: number; others: Array<{ id: string; name: string; quantity: number }> }> = {};
     if (!summary) return map;
     for (const [uid, u] of Object.entries(summary.users || {})) {
       for (const row of u.items || []) {
+        const qty = Number(row.quantity || 0);
         if (!map[row.item_id]) map[row.item_id] = { total: 0, mine: 0, others: [] };
-        map[row.item_id].total += Number(row.quantity || 0);
-        if (uid === userId) map[row.item_id].mine += Number(row.quantity || 0);
-        else if (!map[row.item_id].others.some((x) => x.id === uid)) map[row.item_id].others.push({ id: uid, name: u.user_name });
+        map[row.item_id].total += qty;
+        if (uid === userId) {
+          map[row.item_id].mine += qty;
+        } else if (qty > 0) {
+          const existing = map[row.item_id].others.find((x) => x.id === uid);
+          if (existing) existing.quantity += qty;
+          else map[row.item_id].others.push({ id: uid, name: u.user_name, quantity: qty });
+        }
       }
     }
     return map;
@@ -1540,7 +1546,8 @@ export default function Page() {
     const blockedByOthers = claim.total >= item.quantity && claim.mine <= 0;
     const fullyClaimed = Number(claim.total) >= Number(item.quantity) - 0.0001;
     const mineClaimed = claim.mine > 0;
-    const mineRatio = Math.max(0, Math.min(1, Number(item.quantity) > 0 ? claim.mine / Number(item.quantity) : 0));
+    const mineRatio = Math.max(0, Math.min(1, Number(item.quantity) > 0 ? claim.total / Number(item.quantity) : 0));
+    const remainingQty = Math.max(0, Number((Number(item.quantity) - claim.total).toFixed(2)));
     const claimedWakeClass = fullyClaimed
       ? "opacity-60 transition-all duration-300 ease-in-out hover:opacity-100 focus-within:opacity-100"
       : "";
@@ -1581,21 +1588,42 @@ export default function Page() {
             <span className="font-light">Qty {item.quantity}</span>
             <span className="font-price text-slate-200">Rs {item.cost}</span>
           </div>
-          <div className="relative mt-1 flex items-center justify-between text-xs text-amber-200">
-            <span>You {claim.mine}/{item.quantity}</span>
-            {mineClaimed && (
-              <motion.span
-                layoutId={`claim-chip-${item.id}`}
-                className="rounded-full border border-emerald-300/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] text-emerald-100"
-              >
-                {claim.mine}x claimed
-              </motion.span>
-            )}
+          <div className="relative mt-1 flex flex-wrap items-center justify-between gap-1 text-xs text-amber-200">
+            <span>
+              You {claim.mine}/{item.quantity} · Lobby {claim.total}/{item.quantity}
+            </span>
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[10px] ${
+                fullyClaimed
+                  ? "border-emerald-300/40 bg-emerald-500/20 text-emerald-100"
+                  : claim.total > 0
+                    ? "border-amber-300/40 bg-amber-500/15 text-amber-100"
+                    : "border-white/15 bg-white/5 text-slate-300"
+              }`}
+            >
+              {fullyClaimed ? `${claim.total}x claimed` : `${claim.total}x claimed · ${remainingQty} left`}
+            </span>
           </div>
+          {claim.others.length > 0 && (
+            <div className="relative mt-1.5 flex flex-wrap gap-1">
+              {claim.others.map((entry) => (
+                <span
+                  key={`chip-${entry.id}`}
+                  className="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] text-slate-200"
+                >
+                  {entry.name}: {entry.quantity}x
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="relative mt-2 flex flex-wrap gap-2">
-            <MagneticButton onClick={() => claimItem(item)} className="btn-primary w-full min-h-[44px] px-6 py-2 text-sm active:scale-95 md:w-auto">
-              {claim.mine > 0 ? "Update / Unclaim" : "Claim"}
+            <MagneticButton
+              onClick={() => claimItem(item)}
+              disabled={blockedByOthers}
+              className="btn-primary w-full min-h-[44px] px-6 py-2 text-sm active:scale-95 md:w-auto"
+            >
+              {blockedByOthers ? "Fully Claimed" : claim.mine > 0 ? "Update / Unclaim" : "Claim"}
             </MagneticButton>
             {canHostManage && (
               <>
@@ -1622,7 +1650,7 @@ export default function Page() {
                   onClick={() => requestResetClaim(item, entry.id, entry.name)}
                   className="rounded-full border border-rose-500/50 bg-transparent px-3 py-2 text-[10px] font-semibold text-rose-400 transition hover:bg-rose-500/10 active:scale-95"
                 >
-                  Reset {entry.name}
+                  Reset {entry.name} ({entry.quantity}x)
                 </MagneticButton>
               ))}
             </div>

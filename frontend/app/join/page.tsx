@@ -159,16 +159,19 @@ function JoinPageContent() {
   });
 
   const claimsByItem = useMemo(() => {
-    const map: Record<string, { total: number; mine: number; others: string[] }> = {};
+    const map: Record<string, { total: number; mine: number; others: Array<{ id: string; name: string; quantity: number }> }> = {};
     if (!summary) return map;
     for (const [uid, u] of Object.entries(summary.users || {})) {
       for (const row of u.items || []) {
+        const qty = Number(row.quantity || 0);
         if (!map[row.item_id]) map[row.item_id] = { total: 0, mine: 0, others: [] };
-        map[row.item_id].total += Number(row.quantity || 0);
+        map[row.item_id].total += qty;
         if (uid === userId) {
-          map[row.item_id].mine += Number(row.quantity || 0);
-        } else if (!map[row.item_id].others.includes(u.user_name)) {
-          map[row.item_id].others.push(u.user_name);
+          map[row.item_id].mine += qty;
+        } else if (qty > 0) {
+          const existing = map[row.item_id].others.find((x) => x.id === uid);
+          if (existing) existing.quantity += qty;
+          else map[row.item_id].others.push({ id: uid, name: u.user_name, quantity: qty });
         }
       }
     }
@@ -433,11 +436,13 @@ function JoinPageContent() {
     }
     const t = setInterval(() => {
       if (document.visibilityState === "visible") {
+        loadItems();
         refreshSummary();
       }
     }, 4000);
     const onVisible = () => {
       if (document.visibilityState === "visible") {
+        loadItems();
         refreshSummary();
       }
     };
@@ -658,22 +663,22 @@ function JoinPageContent() {
                   {item.category || "other"}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-xs text-slate-300">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-300">
                 <span>
                   Qty {item.quantity} | Rs {item.cost}
                 </span>
                 <span className="text-amber-200">
-                  You: {claim.mine}/{item.quantity}
+                  You {claim.mine}/{item.quantity} · Lobby {claim.total}/{item.quantity}
                 </span>
               </div>
               {claim.others.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1">
-                  {claim.others.map((name) => (
+                  {claim.others.map((entry) => (
                     <span
-                      key={name}
+                      key={entry.id}
                       className="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] text-slate-200"
                     >
-                      {name}
+                      {entry.name}: {entry.quantity}x
                     </span>
                   ))}
                 </div>
